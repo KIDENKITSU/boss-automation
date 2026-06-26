@@ -21,16 +21,19 @@
     </label>
 
     <section class="meta">
-      <div><b id="count">0</b><span>候选人</span></div>
-      <div><b id="done">0</b><span>已处理</span></div>
-      <div><b id="pending">0</b><span>待核验</span></div>
+      <div class="targetBox">
+        <input id="liveLimitInput" type="number" min="1" max="100" step="1" value="10">
+        <span>目标人数</span>
+      </div>
+      <div><b id="done">0</b><span>已检查</span></div>
+      <div><b id="success">0</b><span>本次成功</span></div>
     </section>
 
     <ol id="candidateList"></ol>
 
     <div class="actions">
       <button id="startBtn" disabled>开始收藏</button>
-      <button id="liveBtn">实时收藏10人</button>
+      <button id="liveBtn">实时收藏</button>
       <button id="diagnoseBtn">诊断当前页</button>
       <button id="stopBtn" disabled>停止</button>
     </div>

@@ -6,15 +6,16 @@ let runtimeVersion = "";
 let versionMismatch = false;
 let warnedVersionMismatch = false;
 let payloadAgeWarning = "";
-const LIVE_LIMIT = 10;
+const DEFAULT_LIVE_LIMIT = 10;
+const MAX_LIVE_LIMIT = 100;
 
 const els = {
   fileInput: document.getElementById("fileInput"),
   status: document.getElementById("status"),
   version: document.getElementById("version"),
-  count: document.getElementById("count"),
+  liveLimitInput: document.getElementById("liveLimitInput"),
   done: document.getElementById("done"),
-  pending: document.getElementById("pending"),
+  success: document.getElementById("success"),
   candidateList: document.getElementById("candidateList"),
   startBtn: document.getElementById("startBtn"),
   liveBtn: document.getElementById("liveBtn"),
@@ -42,7 +43,7 @@ els.log.addEventListener("scroll", () => {
 els.version.textContent = `v${manifestVersion}`;
 
 refreshState();
-pollTimer = setInterval(refreshState, 1000);
+pollTimer = setInterval(refreshState, 300);
 
 async function handleFile(event) {
   const file = event.target.files && event.target.files[0];
@@ -92,18 +93,25 @@ async function startLiveRun() {
   els.startBtn.disabled = true;
   els.liveBtn.disabled = true;
   els.stopBtn.disabled = false;
-  els.count.textContent = String(LIVE_LIMIT);
+  const liveLimit = readLiveLimit();
   els.done.textContent = "0";
-  els.pending.textContent = "0";
+  els.success.textContent = "0";
   setStatus("running", "实时筛选中");
-  await chrome.runtime.sendMessage({ type: "START_LIVE", limit: LIVE_LIMIT });
+  await chrome.runtime.sendMessage({ type: "START_LIVE", limit: liveLimit });
   await refreshState();
 }
 
 async function stopRun() {
   els.stopBtn.disabled = true;
-  await chrome.runtime.sendMessage({ type: "STOP" });
-  await refreshState();
+  setStatus("stopping", "正在停止");
+  appendLocalLog("已发送停止请求");
+  try {
+    await chrome.runtime.sendMessage({ type: "STOP" });
+  } catch (error) {
+    appendLocalLog(error && error.message ? error.message : String(error));
+  } finally {
+    await refreshState();
+  }
 }
 
 async function diagnosePage() {
@@ -140,11 +148,13 @@ function renderState(state) {
   els.version.classList.toggle("mismatch", versionMismatch);
   setStatus(status, state.message || "等待导入");
   els.done.textContent = String(state.done || 0);
-  els.pending.textContent = String(state.pending || 0);
-  els.stopBtn.disabled = !state.running;
-  els.startBtn.disabled = state.running || candidates.length === 0 || versionMismatch;
-  els.liveBtn.disabled = !!state.running || versionMismatch;
-  els.diagnoseBtn.disabled = !!state.running;
+  els.success.textContent = String(state.success || 0);
+  const running = !!state.running && status !== "stopping" && status !== "stopped" && status !== "idle" && status !== "done" && status !== "blocked" && status !== "error";
+  els.stopBtn.disabled = !running;
+  els.startBtn.disabled = running || candidates.length === 0 || versionMismatch;
+  els.liveBtn.disabled = running || versionMismatch;
+  els.liveLimitInput.disabled = running;
+  els.diagnoseBtn.disabled = running;
   els.log.textContent = (state.logs || []).join("\n");
   if (versionMismatch && !warnedVersionMismatch) {
     warnedVersionMismatch = true;
@@ -154,9 +164,8 @@ function renderState(state) {
 }
 
 function renderCandidates() {
-  els.count.textContent = String(candidates.length);
   els.done.textContent = "0";
-  els.pending.textContent = "0";
+  els.success.textContent = "0";
   els.candidateList.innerHTML = "";
 
   candidates.forEach((item) => {
@@ -168,6 +177,15 @@ function renderCandidates() {
     li.append(strong, span);
     els.candidateList.appendChild(li);
   });
+}
+
+function readLiveLimit() {
+  const text = String(els.liveLimitInput.value || "").trim();
+  const parsed = text ? Number(text) : DEFAULT_LIVE_LIMIT;
+  const count = Number.isFinite(parsed) ? Math.floor(parsed) : DEFAULT_LIVE_LIMIT;
+  const limit = Math.max(1, Math.min(MAX_LIVE_LIMIT, count));
+  els.liveLimitInput.value = String(limit);
+  return limit;
 }
 
 function buildPayloadAgeWarning(payload) {

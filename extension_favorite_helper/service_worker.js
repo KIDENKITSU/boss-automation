@@ -1,10 +1,13 @@
 const STATE_KEY = "favoriteHelperState";
-const EXT_VERSION = "0.6.12";
+const EXT_VERSION = "0.6.22";
+const STOP_KEY = "favoriteHelperStopRequested";
 const DEFAULT_LIVE_LIMIT = 10;
+const MAX_LIVE_LIMIT = 100;
+const MAX_LIVE_REFRESHES = 30;
 
 const LIVE_FILTER_CONFIG = {
   maxPages: 1,
-  maxDomScrolls: 8,
+  maxDomScrolls: 1000,
   maxAge: 45,
   educationKeywords: [
     "统招", "全日制", "本科", "学士", "硕士", "博士", "研究生", "MBA", "EMBA"
@@ -62,7 +65,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message.type === "STOP") {
     stopRequested = true;
     appendLog("收到停止请求");
-    patchState({ stopped: true, status: "stopping", message: "正在停止" }).then(sendResponse);
+    chrome.storage.local.set({ [STOP_KEY]: true }).then(() => (
+      patchState({ running: false, stopped: true, status: "stopped", message: "已停止", currentName: "" })
+    )).then(sendResponse);
     return true;
   }
 
@@ -98,7 +103,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
 
   if (message.type === "START_LIVE") {
-    const limit = Number(message.limit || DEFAULT_LIVE_LIMIT) || DEFAULT_LIVE_LIMIT;
+    const limit = normalizeLiveLimit(message.limit);
     runLiveRecommend(limit).then(sendResponse).catch(async (error) => {
       const text = error && error.message ? error.message : String(error);
       await patchState({
@@ -122,6 +127,7 @@ async function runQueue(items) {
   }
 
   stopRequested = false;
+  await chrome.storage.local.set({ [STOP_KEY]: false });
   await patchState({
     ...DEFAULT_STATE,
     running: true,
@@ -214,8 +220,9 @@ async function runQueue(items) {
 }
 
 async function runLiveRecommend(rawLimit) {
-  const limit = Math.max(1, Math.min(10, Number(rawLimit || DEFAULT_LIVE_LIMIT) || DEFAULT_LIVE_LIMIT));
+  const limit = normalizeLiveLimit(rawLimit);
   stopRequested = false;
+  await chrome.storage.local.set({ [STOP_KEY]: false });
   await patchState({
     ...DEFAULT_STATE,
     running: true,
@@ -233,81 +240,122 @@ async function runLiveRecommend(rawLimit) {
     return { ok: false, error: "no_boss_tab" };
   }
 
-  const active = await chrome.tabs.get(tab.id);
-  await appendLog(`实时模式页面 ${shortUrl(active.url || "")}`);
+  const aggregate = { success: 0, failed: 0, pending: 0, done: 0, scanned: 0, eligible: 0 };
+  const processedKeys = new Set();
+  let refreshes = 0;
+  let noProgressRefreshes = 0;
+  let lastValue = null;
 
-  const frames = await getTabFrames(tab.id);
-  const recommendFrames = frames.filter((frame) => String(frame.url || "").includes("/web/frame/recommend"));
-  const frameSummary = frames
-    .slice(0, 6)
-    .map((frame) => `${frame.frameId}:${shortUrl(frame.url || "")}`)
-    .join(" | ");
-  await appendLog(`frame检测: ${frames.length} 个; 推荐frame ${recommendFrames.length}${frameSummary ? `; ${frameSummary}` : ""}`);
-
-  const target = recommendFrames.length
-    ? { tabId: tab.id, frameIds: recommendFrames.map((frame) => frame.frameId) }
-    : { tabId: tab.id, allFrames: true };
-  if (recommendFrames.length) {
-    try {
-      const probe = await chrome.scripting.executeScript({
-        target,
-        func: liveFrameProbe
-      });
-      await appendLog(`frame probe: ${summarizeProbeResults(probe)}`);
-    } catch (error) {
-      await appendLog(`frame probe失败: ${error && error.message ? error.message : String(error)}`);
+  for (let batch = 1; aggregate.success < limit; batch += 1) {
+    if (stopRequested) {
+      await patchState({ running: false, stopped: true, status: "stopped", message: "已停止", currentName: "" });
+      return { ok: true, stopped: true, ...aggregate };
     }
-  }
-  let results = [];
-  let targetLabel = recommendFrames.length ? "recommendFrame" : "allFrames";
-  try {
-    results = await chrome.scripting.executeScript({
-      target,
-      func: liveFavoriteInRecommendPool,
-      args: [{ limit, filterConfig: LIVE_FILTER_CONFIG }]
+
+    const remaining = limit - aggregate.success;
+    const value = await executeLiveRecommendBatch(tab.id, {
+      batch,
+      remaining,
+      totalTarget: limit,
+      aggregate,
+      processedKeys
     });
-    await appendLog(`注入结果(${targetLabel}): ${summarizeInjectionResults(results)}`);
-  } catch (error) {
-    await appendLog(`注入失败(${targetLabel}): ${error && error.message ? error.message : String(error)}`);
-  }
+    lastValue = value;
 
-  let value = pickFrameResult(results, "live");
-  if (!value.liveMode && recommendFrames.length) {
-    targetLabel = "allFramesFallback";
-    try {
-      results = await chrome.scripting.executeScript({
-        target: { tabId: tab.id, allFrames: true },
-        func: liveFavoriteInRecommendPool,
-        args: [{ limit, filterConfig: LIVE_FILTER_CONFIG }]
+    if (value.stopped) {
+      aggregate.success += value.success || 0;
+      aggregate.failed += value.failed || 0;
+      aggregate.pending += value.pending || 0;
+      aggregate.done += value.done || 0;
+      aggregate.scanned += value.scanned || 0;
+      aggregate.eligible += value.eligible || 0;
+      await patchState({
+        running: false,
+        stopped: true,
+        status: "stopped",
+        message: "已停止",
+        done: aggregate.done,
+        success: aggregate.success,
+        failed: aggregate.failed,
+        pending: aggregate.pending,
+        currentName: ""
       });
-      await appendLog(`注入结果(${targetLabel}): ${summarizeInjectionResults(results)}`);
-      value = pickFrameResult(results, "live");
+      await appendLog("实时队列已停止");
+      return { ok: true, stopped: true, ...aggregate };
+    }
+
+    if (!value.liveMode) {
+      await blockRun(`实时脚本没有返回有效结果: ${value.reason || value.error || "no_live_result"}`);
+      return { ok: false, error: value.reason || value.error || "no_live_result", ...aggregate };
+    }
+
+    await appendLog(`实时选中frame: ${shortUrl(value.url || "") || "未知"}; 扫描 ${value.scanned || 0}; 符合 ${value.eligible || 0}; 批次 ${batch}`);
+    for (const line of value.logs || []) {
+      await appendLog(line);
+    }
+
+    if (value.blocked) {
+      await blockRun(value.reason || "页面需要人工处理");
+      return { ok: false, blocked: true, reason: value.reason, ...aggregate };
+    }
+
+    aggregate.success += value.success || 0;
+    aggregate.failed += value.failed || 0;
+    aggregate.pending += value.pending || 0;
+    aggregate.done += value.done || 0;
+    aggregate.scanned += value.scanned || 0;
+    aggregate.eligible += value.eligible || 0;
+    for (const key of value.processedKeys || []) {
+      processedKeys.add(key);
+      if (processedKeys.size > 6000) {
+        processedKeys.delete(processedKeys.values().next().value);
+      }
+    }
+
+    await patchState({
+      done: aggregate.done,
+      success: aggregate.success,
+      failed: aggregate.failed,
+      pending: aggregate.pending,
+      message: `实时处理中：成功 ${aggregate.success}/${limit}`,
+      currentName: ""
+    });
+
+    if (aggregate.success >= limit) break;
+    if (!value.needsRefresh) break;
+
+    const batchProgress = (value.done || 0) + (value.scanned || 0) + (value.success || 0) + (value.failed || 0) + (value.pending || 0);
+    noProgressRefreshes = batchProgress > 0 ? 0 : noProgressRefreshes + 1;
+    if (noProgressRefreshes >= 2) {
+      await appendLog("刷新后仍未发现新候选人，停止补扫");
+      break;
+    }
+    if (refreshes >= MAX_LIVE_REFRESHES) {
+      await appendLog(`已达到最大刷新次数 ${MAX_LIVE_REFRESHES}，停止补扫`);
+      break;
+    }
+
+    refreshes += 1;
+    await appendLog(`当前岗位推荐列表到底但未满目标，刷新页面获取更多牛人 (${refreshes}/${MAX_LIVE_REFRESHES})`);
+    await patchState({ message: `刷新推荐页补扫：成功 ${aggregate.success}/${limit}` });
+    try {
+      await reloadTabAndWait(tab.id, 30000);
+      if (stopRequested) {
+        await patchState({ running: false, stopped: true, status: "stopped", message: "已停止", currentName: "" });
+        await appendLog("实时队列已停止");
+        return { ok: true, stopped: true, ...aggregate };
+      }
+      await delay(2200 + Math.floor(Math.random() * 1200));
     } catch (error) {
-      await appendLog(`注入失败(${targetLabel}): ${error && error.message ? error.message : String(error)}`);
+      await appendLog(`刷新推荐页失败: ${error && error.message ? error.message : String(error)}`);
+      break;
     }
   }
 
-  if (!value.liveMode) {
-    await blockRun(`实时脚本没有返回有效结果: ${value.reason || value.error || "no_live_result"}`);
-    return { ok: false, error: value.reason || value.error || "no_live_result" };
-  }
-  if (value.liveMode) {
-    await appendLog(`实时选中frame: ${shortUrl(value.url || "") || "未知"}; 扫描 ${value.scanned || 0}; 符合 ${value.eligible || 0}`);
-  }
-
-  for (const line of value.logs || []) {
-    await appendLog(line);
-  }
-
-  if (value.blocked) {
-    await blockRun(value.reason || "页面需要人工处理");
-    return { ok: false, blocked: true, reason: value.reason };
-  }
-
-  const success = value.success || 0;
-  const failed = value.failed || 0;
-  const pending = value.pending || 0;
-  const done = value.done || (success + failed + pending);
+  const success = aggregate.success;
+  const failed = aggregate.failed;
+  const pending = aggregate.pending;
+  const done = aggregate.done;
   await patchState({
     running: false,
     status: success > 0 ? "done" : "blocked",
@@ -320,7 +368,84 @@ async function runLiveRecommend(rawLimit) {
     currentName: ""
   });
   await appendLog("实时队列完成");
-  return { ok: success > 0, ...value };
+  return { ok: success > 0, ...(lastValue || {}), ...aggregate };
+}
+
+async function executeLiveRecommendBatch(tabId, options) {
+  const active = await chrome.tabs.get(tabId);
+  await appendLog(`实时模式页面 ${shortUrl(active.url || "")}`);
+
+  const frames = await getTabFrames(tabId);
+  const recommendFrames = frames.filter((frame) => String(frame.url || "").includes("/web/frame/recommend"));
+  const frameSummary = frames
+    .slice(0, 6)
+    .map((frame) => `${frame.frameId}:${shortUrl(frame.url || "")}`)
+    .join(" | ");
+  await appendLog(`frame检测: ${frames.length} 个; 推荐frame ${recommendFrames.length}${frameSummary ? `; ${frameSummary}` : ""}`);
+
+  const target = recommendFrames.length
+    ? { tabId, frameIds: recommendFrames.map((frame) => frame.frameId) }
+    : { tabId, allFrames: true };
+  if (recommendFrames.length) {
+    try {
+      const probe = await chrome.scripting.executeScript({
+        target,
+        func: liveFrameProbe
+      });
+      await appendLog(`frame probe: ${summarizeProbeResults(probe)}`);
+    } catch (error) {
+      await appendLog(`frame probe失败: ${error && error.message ? error.message : String(error)}`);
+    }
+  }
+
+  const args = [{
+    limit: options.remaining,
+    totalTarget: options.totalTarget,
+    baseDone: options.aggregate.done,
+    baseSuccess: options.aggregate.success,
+    baseFailed: options.aggregate.failed,
+    basePending: options.aggregate.pending,
+    processedKeys: Array.from(options.processedKeys),
+    batch: options.batch,
+    filterConfig: LIVE_FILTER_CONFIG
+  }];
+
+  let results = [];
+  let targetLabel = recommendFrames.length ? "recommendFrame" : "allFrames";
+  try {
+    results = await chrome.scripting.executeScript({
+      target,
+      func: liveFavoriteInRecommendPool,
+      args
+    });
+    await appendLog(`注入结果(${targetLabel}): ${summarizeInjectionResults(results)}`);
+  } catch (error) {
+    await appendLog(`注入失败(${targetLabel}): ${error && error.message ? error.message : String(error)}`);
+  }
+
+  let value = pickFrameResult(results, "live");
+  if (!value.liveMode && recommendFrames.length) {
+    targetLabel = "allFramesFallback";
+    try {
+      results = await chrome.scripting.executeScript({
+        target: { tabId, allFrames: true },
+        func: liveFavoriteInRecommendPool,
+        args
+      });
+      await appendLog(`注入结果(${targetLabel}): ${summarizeInjectionResults(results)}`);
+      value = pickFrameResult(results, "live");
+    } catch (error) {
+      await appendLog(`注入失败(${targetLabel}): ${error && error.message ? error.message : String(error)}`);
+    }
+  }
+  return value;
+}
+
+function normalizeLiveLimit(value) {
+  const text = String(value ?? "").trim();
+  const parsed = text ? Number(text) : DEFAULT_LIVE_LIMIT;
+  const count = Number.isFinite(parsed) ? Math.floor(parsed) : DEFAULT_LIVE_LIMIT;
+  return Math.max(1, Math.min(MAX_LIVE_LIMIT, count));
 }
 
 async function getTabFrames(tabId) {
@@ -449,6 +574,49 @@ function waitForTabComplete(tabId, timeoutMs) {
     chrome.tabs.get(tabId).then((tab) => {
       if (tab.status === "complete") finish();
     }).catch(() => {});
+  });
+}
+
+function reloadTabAndWait(tabId, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const stopPoll = setInterval(() => {
+      if (!stopRequested) return;
+      finish();
+    }, 300);
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      clearInterval(stopPoll);
+      chrome.tabs.onUpdated.removeListener(listener);
+      reject(new Error("页面刷新超时"));
+    }, timeoutMs);
+
+    function finish() {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearInterval(stopPoll);
+      chrome.tabs.onUpdated.removeListener(listener);
+      resolve();
+    }
+
+    function listener(updatedTabId, changeInfo) {
+      if (updatedTabId !== tabId || changeInfo.status !== "complete") return;
+      finish();
+    }
+
+    chrome.tabs.onUpdated.addListener(listener);
+    chrome.tabs.reload(tabId, {}, () => {
+      const err = chrome.runtime.lastError;
+      if (!err) return;
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearInterval(stopPoll);
+      chrome.tabs.onUpdated.removeListener(listener);
+      reject(new Error(err.message || String(err)));
+    });
   });
 }
 
@@ -1048,12 +1216,12 @@ async function favoriteInPage(item) {
 
   async function waitForCardConfirm(card) {
     const started = Date.now();
-    while (Date.now() - started < 4500) {
+    while (Date.now() - started < 2800) {
       if (detectBlockers().length) {
         return { ok: false, blocked: true, reason: `页面需要人工处理: ${detectBlockers().join(", ")}` };
       }
       if (findConfirmElementIn(card)) return { ok: true };
-      await sleep(250);
+      await sleep(140);
     }
     return { ok: false, reason: "点击候选人卡片收藏后未看到确认态" };
   }
@@ -1328,7 +1496,17 @@ async function favoriteInPage(item) {
 async function liveFavoriteInRecommendPool(options) {
   try {
   const logs = [];
-  const limit = Math.max(1, Math.min(10, Number((options || {}).limit || 10) || 10));
+  const rawLimitText = String((options || {}).limit ?? "").trim();
+  const rawLimit = rawLimitText ? Number(rawLimitText) : 10;
+  const limit = Math.max(1, Math.min(100, Number.isFinite(rawLimit) ? Math.floor(rawLimit) : 10));
+  const totalTarget = Math.max(limit, Math.min(100, Number((options || {}).totalTarget || limit) || limit));
+  const baseDone = Math.max(0, Number((options || {}).baseDone || 0) || 0);
+  const baseSuccess = Math.max(0, Number((options || {}).baseSuccess || 0) || 0);
+  const baseFailed = Math.max(0, Number((options || {}).baseFailed || 0) || 0);
+  const basePending = Math.max(0, Number((options || {}).basePending || 0) || 0);
+  const externalProcessedKeys = Array.isArray((options || {}).processedKeys)
+    ? (options || {}).processedKeys.map((key) => String(key || "")).filter(Boolean)
+    : [];
   const filterConfig = ((options || {}).filterConfig) || {};
   const maxPages = Math.max(1, Math.min(10, Number(filterConfig.maxPages || 6) || 6));
   const baseResult = () => ({
@@ -1344,7 +1522,7 @@ async function liveFavoriteInRecommendPool(options) {
       chrome.runtime.sendMessage({
         type: "LIVE_PROGRESS",
         data: {
-          total: limit,
+          total: totalTarget,
           ...payload
         }
       }, () => {
@@ -1354,6 +1532,27 @@ async function liveFavoriteInRecommendPool(options) {
       });
     } catch (_) {}
   }
+  async function shouldStopLiveRun() {
+    try {
+      if (typeof chrome === "undefined" || !chrome.storage || !chrome.storage.local) return false;
+      const data = await chrome.storage.local.get("favoriteHelperStopRequested");
+      return !!data.favoriteHelperStopRequested;
+    } catch (_) {
+      return false;
+    }
+  }
+  const stoppedResult = (partial = {}) => ({
+    stopped: true,
+    reason: "用户停止",
+    success: 0,
+    failed: 0,
+    pending: 0,
+    done: 0,
+    scanned: 0,
+    eligible: 0,
+    processedKeys: [],
+    ...partial
+  });
   const blockers = detectBlockers();
   if (!location.href.includes("zhipin.com")) {
     return { ...baseResult(), ok: false, reason: `不是 BOSS 页面: ${location.href}`, logs };
@@ -1383,6 +1582,8 @@ async function liveFavoriteInRecommendPool(options) {
     failed: runResult.failed,
     pending: runResult.pending,
     done: runResult.done,
+    needsRefresh: !!runResult.needsRefresh,
+    processedKeys: runResult.processedKeys || [],
     liveMode: true,
     scanned: runResult.scanned,
     eligible: runResult.eligible,
@@ -1398,13 +1599,28 @@ async function liveFavoriteInRecommendPool(options) {
     let done = 0;
     let scanned = 0;
     let eligible = 0;
-    let stagnant = 0;
-    const processed = new Set();
-    const maxScrolls = Math.max(0, Math.min(12, Number(cfg.maxDomScrolls || 5) || 5));
-    const maxAttempts = Math.max(limit, Math.min(24, limit + 8));
+    let noNewRounds = 0;
+    const processed = new Set(externalProcessedKeys);
+    const localProcessedKeys = [];
+    const configuredMaxScrolls = Math.max(0, Number(cfg.maxDomScrolls || 0) || 0);
+    const scaledMaxScrolls = Math.max(200, limit * 30);
+    const maxScrolls = Math.max(10, Math.min(3000, Math.max(configuredMaxScrolls, scaledMaxScrolls)));
+    const progressText = () => `${baseSuccess + success}/${totalTarget}`;
     const pushProgress = (message, currentName = "") => {
-      emitLiveProgress({ done, success, failed, pending, currentName, message });
+      emitLiveProgress({
+        done: baseDone + done,
+        success: baseSuccess + success,
+        failed: baseFailed + failed,
+        pending: basePending + pending,
+        currentName,
+        message
+      });
     };
+
+    if (await shouldStopLiveRun()) {
+      logsOut.push("收到停止请求，已停止实时筛选");
+      return stoppedResult({ logs, success, failed, pending, done, scanned, eligible, processedKeys: localProcessedKeys });
+    }
 
     const clearedAtStart = await tryCloseDetailPanel();
     if (!clearedAtStart) {
@@ -1423,37 +1639,59 @@ async function liveFavoriteInRecommendPool(options) {
     }
     scrollRecommendListToTop();
     await sleep(450);
-    pushProgress(`实时处理中 ${done}/${limit}`);
+    pushProgress(`实时处理中：已检查 ${baseDone + done} 人，成功 ${progressText()}`);
 
-    for (let round = 0; success < limit && done < maxAttempts && round <= maxScrolls; round += 1) {
+    for (let round = 0; success < limit && round <= maxScrolls; round += 1) {
+      if (await shouldStopLiveRun()) {
+        logsOut.push("收到停止请求，已停止实时筛选");
+        return stoppedResult({ logs, success, failed, pending, done, scanned, eligible, processedKeys: localProcessedKeys });
+      }
       const candidates = collectDomRecommendCandidates(cfg, logsOut);
-      scanned += candidates.length;
-      const eligibleNow = candidates.filter((item) => item.result && item.result.eligible);
-      eligible += eligibleNow.length;
-      logsOut.push(`DOM实时轮次 ${round + 1}/${maxScrolls + 1}: 扫描 ${candidates.length} 张，可见符合 ${eligibleNow.length} 人，已处理 ${done} 人，成功 ${success}/${limit}`);
-      pushProgress(`实时轮次 ${round + 1}/${maxScrolls + 1}：已处理 ${done} 人，成功 ${success}/${limit}`);
+      const nextCandidate = candidates.find((item) => !processed.has(candidateDedupeKey(item)));
+      logsOut.push(`DOM实时轮次 ${round + 1}: 当前视口 ${candidates.length} 张候选卡片，已检查 ${baseDone + done} 人，成功 ${progressText()}`);
+      if (candidates.length) {
+        logsOut.push(`DOM实时轮次 ${round + 1}: 视口顺序 ${candidates.map((item) => item.name).slice(0, 12).join(" / ")}`);
+      }
+      pushProgress(`实时轮次 ${round + 1}：已检查 ${baseDone + done} 人，成功 ${progressText()}`);
 
       let processedThisRound = 0;
-      for (const candidate of eligibleNow) {
-        if (success >= limit || done >= maxAttempts) break;
+      if (nextCandidate) {
+        const candidate = nextCandidate;
         const key = candidateDedupeKey(candidate);
-        if (processed.has(key)) continue;
         processed.add(key);
+        localProcessedKeys.push(key);
+        done += 1;
+        scanned += 1;
+        processedThisRound += 1;
+
+        if (!candidate.result || !candidate.result.eligible) {
+          const reason = candidate.result ? candidate.result.reason : "未通过筛选";
+          logsOut.push(`${candidate.name}: 筛选未通过 - ${reason}`);
+          pushProgress(`已检查 ${baseDone + done} 人，成功 ${progressText()}`, candidate.name);
+          continue;
+        }
+        eligible += 1;
 
         if (detectBlockers().length) {
           pushProgress(`实时暂停：页面需要人工处理`, candidate.name);
-          return { blocked: true, reason: `页面需要人工处理: ${detectBlockers().join(", ")}`, logs, success, failed, pending, done, scanned, eligible };
+          return { blocked: true, reason: `页面需要人工处理: ${detectBlockers().join(", ")}`, logs, success, failed, pending, done, scanned, eligible, processedKeys: localProcessedKeys };
+        }
+        if (await shouldStopLiveRun()) {
+          logsOut.push("收到停止请求，已停止实时筛选");
+          return stoppedResult({ logs, success, failed, pending, done, scanned, eligible, processedKeys: localProcessedKeys });
         }
 
-        pushProgress(`正在处理 ${candidate.name}（第 ${done + 1} 次尝试，成功 ${success}/${limit}）`, candidate.name);
+        pushProgress(`正在处理 ${candidate.name}（已检查 ${baseDone + done} 人，成功 ${progressText()}）`, candidate.name);
         logsOut.push(`${candidate.name}: 符合 - ${candidate.result.summary}`);
         const fav = await favoriteDomCandidate(candidate);
-        done += 1;
-        processedThisRound += 1;
+        if (fav.stopped) {
+          logsOut.push(`${candidate.name}: 已停止 - ${fav.reason || "用户停止"}`);
+          return stoppedResult({ logs, success, failed, pending, done, scanned, eligible, processedKeys: localProcessedKeys });
+        }
         if (fav.blocked) {
           logsOut.push(`${candidate.name}: 暂停 - ${fav.reason}`);
           pushProgress(`实时暂停：${candidate.name}`, candidate.name);
-          return { blocked: true, reason: fav.reason, logs, success, failed, pending, done, scanned, eligible };
+          return { blocked: true, reason: fav.reason, logs, success, failed, pending, done, scanned, eligible, processedKeys: localProcessedKeys };
         }
         if (fav.ok) {
           success += 1;
@@ -1466,28 +1704,40 @@ async function liveFavoriteInRecommendPool(options) {
           logsOut.push(`${candidate.name}: 收藏失败 - ${fav.reason || "未知"}`);
           if (fav.detail) logsOut.push(`${candidate.name}: ${fav.detail}`);
         }
-        pushProgress(`已处理 ${done} 人：成功 ${success}/${limit}，失败 ${failed}，待核验 ${pending}`, candidate.name);
-        if (success >= limit || done >= maxAttempts) break;
-        await sleep(2600 + Math.floor(Math.random() * 1800));
+        pushProgress(`已检查 ${baseDone + done} 人：成功 ${progressText()}，失败 ${baseFailed + failed}，待核验 ${basePending + pending}`, candidate.name);
+        if (fav.ok) {
+          await sleep(900 + Math.floor(Math.random() * 650));
+        } else if (fav.pendingVerify) {
+          await sleep(650 + Math.floor(Math.random() * 450));
+        } else {
+          await sleep(250 + Math.floor(Math.random() * 250));
+        }
       }
 
-      if (success >= limit || done >= maxAttempts) break;
+      if (success >= limit) break;
       if (processedThisRound === 0) {
-        stagnant += 1;
+        noNewRounds += 1;
       } else {
-        stagnant = 0;
+        noNewRounds = 0;
       }
-      if (round >= maxScrolls || stagnant >= 2) break;
-      pushProgress(`继续扫描推荐列表：已处理 ${done} 人，成功 ${success}/${limit}`);
-      scrollRecommendList();
-      await sleep(850 + Math.floor(Math.random() * 450));
+      pushProgress(`继续扫描推荐列表：已检查 ${baseDone + done} 人，成功 ${progressText()}`);
+      if (await shouldStopLiveRun()) {
+        logsOut.push("收到停止请求，已停止实时筛选");
+        return stoppedResult({ logs, success, failed, pending, done, scanned, eligible, processedKeys: localProcessedKeys });
+      }
+      const moved = scrollRecommendList();
+      if (!moved && noNewRounds >= 2) {
+        logsOut.push(`推荐列表已到底且没有新候选人：已检查 ${baseDone + done} 人，成功 ${progressText()}`);
+        return { success, failed, pending, done, scanned, eligible, needsRefresh: success < limit, processedKeys: localProcessedKeys };
+      }
+      await sleep(320 + Math.floor(Math.random() * 220));
     }
 
-    if (success < limit && done >= maxAttempts) {
-      logsOut.push(`实时模式达到最大尝试上限：已处理 ${done} 人，成功 ${success}/${limit}`);
+    if (success < limit) {
+      logsOut.push(`实时模式未凑满目标：已检查 ${baseDone + done} 人，成功 ${progressText()}，推荐池可能已无更多可处理候选人`);
     }
-    pushProgress(`实时处理完成：已处理 ${done} 人，成功 ${success}/${limit}`);
-    return { success, failed, pending, done, scanned, eligible };
+    pushProgress(`实时处理完成：已检查 ${baseDone + done} 人，成功 ${progressText()}`);
+    return { success, failed, pending, done, scanned, eligible, needsRefresh: success < limit, processedKeys: localProcessedKeys };
   }
 
   function collectDomRecommendCandidates(cfg, logsOut) {
@@ -1627,6 +1877,9 @@ async function liveFavoriteInRecommendPool(options) {
   }
 
   async function favoriteDomCandidate(candidate) {
+    if (await shouldStopLiveRun()) {
+      return { ok: false, stopped: true, reason: "用户停止" };
+    }
     const cleared = await tryCloseDetailPanel();
     if (!cleared) {
       return {
@@ -1648,44 +1901,25 @@ async function liveFavoriteInRecommendPool(options) {
         detail: `${candidate.detail || ""}; ${describeElement(already)}`
       };
     }
-    hoverElement(card);
-    await sleep(250);
-    const button = candidate.button && document.contains(candidate.button)
-      ? candidate.button
-      : await findFavoriteButtonInCardLive(card);
-    if (!button) {
-      const detailResult = await favoriteFromCandidateDetail(card, candidate);
-      if (detailResult.blocked || detailResult.ok || detailResult.pendingVerify) {
-        return {
-          ...detailResult,
-          detail: `${candidate.detail || ""}; ${detailResult.detail || ""}`
-        };
-      }
+    const detailResult = await favoriteFromCandidateDetail(card, candidate);
+    if (detailResult.stopped) return detailResult;
+    if (detailResult.blocked || detailResult.ok || detailResult.pendingVerify) {
       return {
-        ok: false,
-        reason: detailResult.reason || "DOM候选卡片和详情内均未找到可信收藏按钮",
-        detail: `${candidate.detail || ""}; ${describeRightIconCandidates(card)}; ${detailResult.detail || ""}; ${describeClickableSamples(card)}`
-      };
-    }
-    const clickedInfo = describeElement(button);
-    clickElement(button);
-    const confirm = await waitForCardConfirm(card);
-    if (confirm.blocked) return confirm;
-    if (confirm.ok) {
-      return {
-        ok: true,
-        method: "DOM当前卡片",
-        detail: `${candidate.detail || ""}; ${clickedInfo}`
+        ...detailResult,
+        detail: `${candidate.detail || ""}; ${detailResult.detail || ""}`
       };
     }
     return {
       ok: false,
-      reason: confirm.reason || "点击当前卡片收藏后未看到确认态",
-      detail: `${candidate.detail || ""}; ${clickedInfo}`
+      reason: detailResult.reason || "DOM候选卡片和详情内均未找到可信收藏按钮",
+      detail: `${candidate.detail || ""}; ${describeRightIconCandidates(card)}; ${detailResult.detail || ""}; ${describeClickableSamples(card)}`
     };
   }
 
   async function favoriteFromCandidateDetail(card, candidate) {
+    if (await shouldStopLiveRun()) {
+      return { ok: false, stopped: true, reason: "用户停止" };
+    }
     await tryCloseDetailPanel();
     const opener = findDetailOpenTarget(card);
     if (!opener) {
@@ -1707,9 +1941,14 @@ async function liveFavoriteInRecommendPool(options) {
       };
     }
 
-    const deadline = Date.now() + 5200;
+    const deadline = Date.now() + 3600;
     let lastDetail = "";
+    let detailCheckedNoCoworker = false;
     while (Date.now() < deadline) {
+      if (await shouldStopLiveRun()) {
+        await tryCloseDetailPanel();
+        return { ok: false, stopped: true, reason: "用户停止" };
+      }
       const blockers = detectBlockers();
       if (blockers.length) {
         return { ok: false, blocked: true, reason: `页面需要人工处理: ${blockers.join(", ")}` };
@@ -1725,25 +1964,27 @@ async function liveFavoriteInRecommendPool(options) {
         };
       }
 
-      const inlineButton = await findFavoriteButtonInCardLive(card);
-      if (inlineButton) {
-        const clickedInfo = describeElement(inlineButton);
-        clickElement(inlineButton);
-        const confirm = await waitForCardConfirm(card);
-        await tryCloseDetailPanel();
-        if (confirm.blocked) return confirm;
-        if (confirm.ok) {
+      if (detailCheckedNoCoworker) {
+        const inlineButton = await findFavoriteButtonInCardLive(card);
+        if (inlineButton) {
+          const clickedInfo = describeElement(inlineButton);
+          clickElement(inlineButton);
+          const confirm = await waitForCardConfirm(card);
+          await tryCloseDetailPanel();
+          if (confirm.blocked) return confirm;
+          if (confirm.ok) {
+            return {
+              ok: true,
+              method: "详情展开后卡片DOM",
+              detail: `详情打开目标: ${openerInfo}; ${clickedInfo}`
+            };
+          }
           return {
-            ok: true,
-            method: "详情展开后卡片DOM",
+            ok: false,
+            reason: confirm.reason || "详情展开后点击收藏未看到确认态",
             detail: `详情打开目标: ${openerInfo}; ${clickedInfo}`
           };
         }
-        return {
-          ok: false,
-          reason: confirm.reason || "详情展开后点击收藏未看到确认态",
-          detail: `详情打开目标: ${openerInfo}; ${clickedInfo}`
-        };
       }
 
       const scope = findOpenedDetailScope(card, beforeUrl);
@@ -1758,6 +1999,16 @@ async function liveFavoriteInRecommendPool(options) {
             detail: `详情打开目标: ${openerInfo}; ${lastDetail}; 错误详情关闭=${closedWrongDetail ? "是" : "否"}`
           };
         }
+        const coworker = hasRecentCoworkerCommunicationRecord(scope, 30);
+        if (coworker.found) {
+          await tryCloseDetailPanel(scope);
+          return {
+            ok: false,
+            reason: "同事近30天内沟通过，已跳过",
+            detail: `详情打开目标: ${openerInfo}; ${coworker.detail || "发现近30天同事沟通记录"}`
+          };
+        }
+        detailCheckedNoCoworker = true;
         const already = findConfirmElementIn(scope);
         if (already) {
           await tryCloseDetailPanel(scope);
@@ -1792,7 +2043,7 @@ async function liveFavoriteInRecommendPool(options) {
         lastDetail = `详情范围: ${describeElement(scope)}; 详情内未发现可信收藏按钮`;
       }
 
-      await sleep(350);
+      await sleep(160);
     }
 
     await tryCloseDetailPanel();
@@ -1842,7 +2093,7 @@ async function liveFavoriteInRecommendPool(options) {
 
   async function clickCandidateCardBody(card, preferred, candidate) {
     card.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-    await sleep(320);
+    await sleep(160);
     const target = preferred && document.contains(preferred) ? preferred : card;
     const cardRect = card.getBoundingClientRect();
     const targetRect = target.getBoundingClientRect();
@@ -1990,6 +2241,118 @@ async function liveFavoriteInRecommendPool(options) {
     };
   }
 
+  function hasRecentCoworkerCommunicationRecord(scope, days) {
+    if (!scope) return { found: false };
+    const fullText = normalizeText(scope.innerText || scope.textContent || "");
+    const titleIndex = fullText.indexOf("同事沟通进度");
+    if (titleIndex < 0) return { found: false };
+
+    const sectionText = fullText.slice(titleIndex, Math.min(fullText.length, titleIndex + 900));
+    const beforeTitle = fullText.slice(Math.max(0, titleIndex - 80), titleIndex);
+    const hasRecordText = hasCoworkerRecordText(sectionText);
+    const onlyLockedPrompt = /合作客户专享|了解同事沟通进度/.test(beforeTitle + sectionText)
+      && !hasRecordText;
+    if (onlyLockedPrompt) return { found: false };
+    if (!hasRecordText) return { found: false };
+
+    const nodes = Array.from(scope.querySelectorAll("div,section,ul,ol,li,p,span"));
+    const titleNode = nodes.find((node) => {
+      const text = normalizeText(node.innerText || node.textContent || "");
+      return text === "同事沟通进度" || /^同事沟通进度$/.test(text);
+    });
+    const sectionNode = titleNode ? findCommunicationSectionNode(titleNode, scope) : null;
+    if (sectionNode) {
+      const sectionNodeText = normalizeText(sectionNode.innerText || sectionNode.textContent || "");
+      const recent = recentCoworkerCommunicationInText(sectionNodeText, days);
+      if (recent.found) {
+        return {
+          found: true,
+          detail: `同事近${days}天内沟通过: ${recent.detail}; ${sectionNodeText.slice(0, 140)}`
+        };
+      }
+      return { found: false };
+    }
+
+    const recent = recentCoworkerCommunicationInText(sectionText, days);
+    return recent.found
+      ? { found: true, detail: `同事近${days}天内沟通过: ${recent.detail}; ${sectionText.slice(0, 140)}` }
+      : { found: false };
+  }
+
+  function findCommunicationSectionNode(titleNode, scope) {
+    let node = titleNode;
+    for (let depth = 0; node && node !== scope && depth < 5; depth += 1, node = node.parentElement) {
+      const text = normalizeText(node.innerText || node.textContent || "");
+      if (text.includes("同事沟通进度") && hasCoworkerRecordText(text)) {
+        return node;
+      }
+    }
+    if (titleNode.parentElement) {
+      const siblings = Array.from(titleNode.parentElement.children || []);
+      const titleIndex = siblings.indexOf(titleNode);
+      if (titleIndex >= 0) {
+        for (const sibling of siblings.slice(titleIndex, titleIndex + 6)) {
+          const text = normalizeText(sibling.innerText || sibling.textContent || "");
+          if (/同事沟通进度/.test(text) || hasCoworkerRecordText(text)) {
+            return sibling;
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  function hasCoworkerRecordText(text) {
+    return /同事.{0,16}(?:向\s*T\s*A|发起沟通|回复|已沟通|沟通过|发送|联系)|(?:向\s*T\s*A).{0,16}(?:发起沟通|沟通过)|\d{4}-\d{2}-\d{2}\s+\d{1,2}:\d{2}/i.test(String(text || ""));
+  }
+
+  function recentCoworkerCommunicationInText(text, days) {
+    text = normalizeText(text || "");
+    if (!hasCoworkerRecordText(text)) return { found: false };
+    if (/刚刚|刚才|今天|今日|昨天|昨日|前天|本周|这周|近\s*30\s*天|30\s*天内|月内/.test(text)) {
+      return { found: true, detail: "相对时间显示在30天内" };
+    }
+
+    const cutoff = Date.now() - Math.max(1, Number(days || 30)) * 24 * 60 * 60 * 1000;
+    const dates = extractCommunicationDates(text);
+    if (!dates.length) {
+      return { found: true, detail: "有沟通记录但未识别到日期，按近期处理" };
+    }
+    const recent = dates
+      .filter((date) => date.getTime() >= cutoff)
+      .sort((a, b) => b.getTime() - a.getTime())[0];
+    if (!recent) return { found: false };
+    return { found: true, detail: `最近沟通 ${formatDateForLog(recent)}` };
+  }
+
+  function extractCommunicationDates(text) {
+    const out = [];
+    const now = new Date();
+    const addDate = (year, month, day, hour = 0, minute = 0, assumePast = false) => {
+      const date = new Date(Number(year), Number(month) - 1, Number(day), Number(hour) || 0, Number(minute) || 0, 0, 0);
+      if (Number.isNaN(date.getTime())) return;
+      if (assumePast && date.getTime() > now.getTime() + 24 * 60 * 60 * 1000) {
+        date.setFullYear(date.getFullYear() - 1);
+      }
+      out.push(date);
+    };
+
+    String(text || "").replace(/(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})日?(?:\s+(\d{1,2}):(\d{2}))?/g, (_m, y, mo, d, h, mi) => {
+      addDate(y, mo, d, h, mi);
+      return _m;
+    });
+    String(text || "").replace(/(^|[^\d./年-])(\d{1,2})[-/.月](\d{1,2})日?(?:\s+(\d{1,2}):(\d{2}))?/g, (_m, prefix, mo, d, h, mi) => {
+      addDate(now.getFullYear(), mo, d, h, mi, true);
+      return _m;
+    });
+    return out;
+  }
+
+  function formatDateForLog(date) {
+    const pad = (value) => String(value).padStart(2, "0");
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+  }
+
   function extractDetailIdentityMarkers(text) {
     const normalized = normalizeText(text);
     const markers = [];
@@ -2074,7 +2437,8 @@ async function liveFavoriteInRecommendPool(options) {
 
   async function waitForDetailConfirm(scope) {
     const started = Date.now();
-    while (Date.now() - started < 4500) {
+    while (Date.now() - started < 2800) {
+      if (await shouldStopLiveRun()) return { ok: false, stopped: true, reason: "用户停止" };
       if (detectBlockers().length) {
         return { ok: false, blocked: true, reason: `页面需要人工处理: ${detectBlockers().join(", ")}` };
       }
@@ -2082,7 +2446,7 @@ async function liveFavoriteInRecommendPool(options) {
         const confirm = findConfirmElementIn(scope);
         if (confirm) return { ok: true, detail: describeElement(confirm) };
       }
-      await sleep(250);
+      await sleep(140);
     }
     return { ok: false, reason: "点击详情收藏后未看到确认态" };
   }
@@ -2112,14 +2476,14 @@ async function liveFavoriteInRecommendPool(options) {
       })[0];
     if (close) {
       clickElement(close);
-      await sleep(450);
+      await sleep(220);
     } else {
       pressEscape();
-      await sleep(300);
+      await sleep(180);
     }
     if (findOpenedDetailOverlays().length) {
       pressEscape();
-      await sleep(350);
+      await sleep(220);
     }
     return findOpenedDetailOverlays().length === 0;
   }
@@ -2458,8 +2822,8 @@ async function liveFavoriteInRecommendPool(options) {
     const viewportW = window.innerWidth || document.documentElement.clientWidth || 0;
     return rect.width > 0
       && rect.height > 0
-      && rect.top >= 40
-      && rect.bottom <= viewportH - 40
+      && rect.bottom > 120
+      && rect.top < viewportH - 80
       && rect.right > 120
       && rect.left < viewportW - 20;
   }
@@ -2834,6 +3198,7 @@ async function liveFavoriteInRecommendPool(options) {
   async function waitForCardConfirm(card) {
     const started = Date.now();
     while (Date.now() - started < 4500) {
+      if (await shouldStopLiveRun()) return { ok: false, stopped: true, reason: "用户停止" };
       if (detectBlockers().length) {
         return { ok: false, blocked: true, reason: `页面需要人工处理: ${detectBlockers().join(", ")}` };
       }
@@ -2877,9 +3242,14 @@ async function liveFavoriteInRecommendPool(options) {
   }
 
   function scrollRecommendList() {
+    let moved = false;
     scrollTargets().forEach((target) => {
-      target.scrollTo({ top: Math.min(target.scrollTop + Math.max(420, target.clientHeight * 0.8), target.scrollHeight), behavior: "instant" });
+      const before = target.scrollTop;
+      const nextTop = Math.min(target.scrollTop + Math.max(420, target.clientHeight * 0.75), target.scrollHeight);
+      target.scrollTo({ top: nextTop, behavior: "instant" });
+      if (Math.abs(target.scrollTop - before) > 8 || Math.abs(nextTop - before) > 8) moved = true;
     });
+    return moved;
   }
 
   function scrollTargets() {
