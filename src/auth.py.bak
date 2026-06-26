@@ -1,0 +1,41 @@
+"""
+登录认证 v4.2 — 最小干涉，完全人工
+====================================
+不自动导航，不自动检测。用户在自己打开的 Chrome 中手动操作。
+脚本只负责验证是否已登录。
+"""
+
+import os, sys
+from pathlib import Path
+from playwright.async_api import Page, BrowserContext
+
+
+async def _verify_login(page: Page) -> bool:
+    """BST cookie 存在即为已登录"""
+    try:
+        cookies = await page.context.cookies()
+        for ck in cookies:
+            if ck["name"] == "bst" and ck["value"]:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+async def ensure_logged_in(page: Page, context: BrowserContext, config: dict) -> bool:
+    """验证已登录：只检查 cookie，不做任何页面操作"""
+    browser_cfg = config.get("browser", {})
+    raw_path = browser_cfg.get("session_file", "./data/session.json")
+    if not os.path.isabs(raw_path):
+        raw_path = str(Path(__file__).resolve().parent.parent / raw_path)
+    session_path = raw_path
+
+    # 检查 BST cookie
+    if await _verify_login(page):
+        print("  ✅ 已登录")
+        from src.browser import save_session
+        await save_session(context, session_path)
+        return True
+
+    print("  ⚠️ 未检测到登录状态 (无 BST cookie)")
+    return False

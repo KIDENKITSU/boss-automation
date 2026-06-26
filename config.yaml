@@ -1,0 +1,155 @@
+﻿# ============================================================
+# BOSS直聘 招聘端自动化筛选与收藏 — 配置文件 v2.1
+# ============================================================
+
+# ---------- 风险等级 ----------
+# conservative: 保守（50/day, 5-10s延迟, 仅安全时段, API优先）
+# normal:      正常（200/day, 3-8s延迟, 安全时段建议, API+DOM）
+# aggressive:  激进（500/day, 1-3s延迟, 不限时段, 全部方式）
+risk_level: "normal"
+
+# ---------- 浏览器 ----------
+browser:
+  headless: false                    # true=后台; false=显示窗口（推荐）
+  viewport_width: 1440
+  viewport_height: 900
+  session_file: "./data/session.json"
+  cdp_url: "http://127.0.0.1:9223"                       # CDP 模式留空则自动 Launch
+  channel: "chrome"                 # 真实 Chrome 反检测效果远好于 Chromium。可为 "chrome"/"msedge"/""
+
+# ---------- BOSS直聘关键URL ----------
+urls:
+  login_page: "https://www.zhipin.com/web/user/?ka=header-login"
+  job_manage: "https://www.zhipin.com/web/chat/job/list"
+  recruit_home: "https://www.zhipin.com/web/chat/recommend"
+
+# ---------- 候选人筛选条件 ----------
+filters:
+  education:
+    platform_options: ["本科", "硕士", "博士", "MBA", "EMBA"]
+    fulltime_keywords:
+      - "统招"
+      - "全日制"
+      - "本科"
+      - "学士"
+      - "硕士"
+      - "博士"
+      - "研究生"
+
+  english:
+    keywords:
+      # 国内英语考试
+      - "英语六级"
+      - "CET-6"
+      - "CET6"
+      - "大学英语六级"
+      - "英语四级"
+      - "专四"
+      - "专八"
+      - "TEM-4"
+      - "TEM-8"
+      - "英语专业八级"
+      - "英语专业四级"
+      # 国际英语考试
+      - "雅思"
+      - "IELTS"
+      - "托福"
+      - "TOEFL"
+      - "BEC"
+      - "商务英语"
+      - "PTE"
+      - "多邻国"
+      - "Duolingo"
+      - "中级口译"
+      - "高级口译"
+      - "口译"
+      - "翻译资格"
+      - "CATTI"
+      # 留学背景
+      - "留学"
+      - "海归"
+      - "海外"
+      - "国外"
+      # 专业背景
+      - "英语专业"
+      - "英文专业"
+      - "翻译专业"
+      - "商务英语专业"
+      - "英语母语"
+      - "全英文"
+      - "双语"
+
+  age:
+    max: 45
+
+  target_groups:
+    keywords:
+      - "25届"
+      - "26届"
+      - "应届"
+      - "2025"
+      - "2026"
+      - "在读"
+      - "硕士"
+      - "博士"
+      - "研究生"
+
+# ---------- 收藏行为 ----------
+bookmark:
+  max_per_location: 60              # 每个地区最多收藏人数
+  daily_max: 200                    # 每日收藏上限（超限暂停到次日）
+  batch_size: 18                    # 每收藏 N 人后强制休息
+  batch_rest_seconds_min: 20        # 批次休息最短秒数
+  batch_rest_seconds_max: 40        # 批次休息最长秒数
+  action_delay_seconds_min: 3       # 两次收藏间最短间隔
+  action_delay_seconds_max: 8       # 两次收藏间最长间隔
+  scroll_probability: 0.3           # 收藏后随机浏览概率
+  api_first: false                  # API 收藏曾出现假成功，默认改用可验证的页面点击
+  require_dom_verify: true          # 看到“已收藏/取消收藏”等确认态后才写入数据库
+  pause_for_extension: true         # 阶段3默认暂停并导出候选人，最终收藏交给浏览器扩展
+
+# ---------- 搜索行为 ----------
+search:
+  max_pages_per_location: 8         # 每个地区最多翻页数
+  candidates_per_page: 15           # 每页大约候选人数量
+  page_scroll_pause: 2.0            # 翻页后等待加载秒数
+  detail_view_delay_min: 2          # 查看简历最短停留秒数
+  detail_view_delay_max: 5          # 查看简历最长停留秒数
+  api_first: true                   # 优先使用 API 搜索
+
+# ---------- 安全设置 ----------
+safety:
+  safe_hours:                       # 仅在这些时段执行操作
+    - "10:00-11:30"
+    - "14:30-17:00"
+    - "19:00-20:30"
+  stop_on_captcha: true             # 遇到验证码暂停并提示
+  captcha_wait_timeout: 300         # 等待人工解决超时
+  request_lock_interval: 0.8        # 请求锁轮询间隔（秒）
+  max_retries: 3                    # API 最大重试次数
+  retry_base_delay: 1.0             # 重试基础延时（秒）
+
+# ---------- 消息模板（为未来自动打招呼功能做准备）----------
+templates:
+  # 内置默认模板
+  default: "{greeting}，看到你的简历很适合我们{region}的{job_title}岗位，方便聊一下吗？"
+  formal: "尊敬的{name}：\n您好！我在BOSS直聘上看到您的简历，您在{region}地区的经验与我们{job_title}岗位非常匹配。\n请问是否方便进一步沟通？期待您的回复。"
+  casual: "{greeting}～看了你的背景，感觉跟我们{job_title}的岗位挺匹配的，有兴趣聊聊吗 😊"
+  # 可继续添加自定义模板
+  items:
+    - name: "english_teacher"
+      content: "Hello {name}, your background looks great for our {job_title} position in {region}. Would you be interested in a quick chat?"
+      description: "英语岗位专用模板"
+
+# ---------- 健康检查 ----------
+health:
+  check_interval_seconds: 300       # 会话健康检查间隔（默认5分钟）
+  auto_pause_on_failure: true       # 健康检查失败时自动暂停
+  max_consecutive_failures: 2       # 连续失败多少次后停止
+
+# ---------- 日志 ----------
+logging:
+  level: "INFO"                     # DEBUG / INFO / WARNING / ERROR
+  file: "./logs/run.log"
+  format: "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+

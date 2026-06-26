@@ -1,0 +1,501 @@
+"""
+岗位分析模块 v2.3
+==================
+从 BOSS直聘招聘端提取岗位信息，按浏览量排序 Top 10。
+
+v2.3: 更健壮的 SPA 等待、多页面回退、保存调试 HTML、增强文本解析
+"""
+
+import asyncio
+import re
+import json
+from pathlib import Path
+from playwright.async_api import Page
+
+from src.browser import safe_navigate, wait_for_page_ready
+from src.humanizer import random_delay
+
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+CITIES = [
+    "北京", "上海", "深圳", "广州", "杭州", "成都", "武汉", "南京",
+    "苏州", "西安", "长沙", "天津", "重庆", "东莞", "合肥", "郑州",
+    "济南", "青岛", "大连", "厦门", "福州", "无锡", "宁波", "佛山",
+    "南昌", "南宁", "昆明", "贵阳", "石家庄", "哈尔滨", "长春", "沈阳",
+    "太原", "兰州", "海口", "银川", "西宁", "拉萨", "乌鲁木齐",
+    "珠海", "惠州", "中山", "常州", "南通", "徐州", "温州", "绍兴",
+]
+
+
+async def analyze_jobs(page: Page, config: dict, storage) -> list[dict]:
+    """分析岗位流量，返回 Top 10"""
+    urls = config.get("urls", {})
+    recruit_home = urls.get("recruit_home", "https://www.zhipin.com/web/chat/recommend")
+
+    print("\n📊 阶段 1：岗位流量分析")
+    print("-" * 40)
+
+    # 导航到招聘首页
+    print(f"   导航: {recruit_home}")
+    try:
+        await page.goto(recruit_home, wait_until="domcontentloaded", timeout=30000)
+    except Exception:
+        pass
+    await asyncio.sleep(5)
+
+    current_url = page.url
+    print(f"   实际 URL: {current_url[:120]}")
+    if "login" in current_url.lower() or "user" in current_url.lower():
+        print(f"   ⚠️ 被重定向到登录页")
+        return []
+
+    # 保存并检查页面内容
+    await _save_debug_html_async(page)
+
+    # 关键: BOSS SPA — 需要点击侧边栏 "职位管理" 才能看到岗位列表
+    print("   点击「职位管理」...")
+    clicked = await _click_sidebar_job_manage(page)
+    if clicked:
+        await asyncio.sleep(3)
+        await _save_debug_html_async(page, suffix="_after_click")
+
+    # 策略1: API 提取
+    jobs = await _try_api_multi(page, config)
+    if jobs:
+        print(f"   ✅ API: {len(jobs)} 个岗位")
+
+    # 策略2: 页面文本解析
+    if not jobs:
+        print("   API 无数据，尝试文本解析...")
+        jobs = await _extract_from_full_text(page)
+
+    # 策略3: DOM 扫描
+    if not jobs:
+        print("   文本解析无数据，DOM 扫描...")
+        await _safe_scroll(page)
+        jobs = await _extract_generic_dom(page)
+
+    if not jobs:
+        _print_diagnostic(page)
+        return []
+
+    # 排序
+    jobs.sort(key=lambda j: j.get("view_count", 0), reverse=True)
+    top_n = min(10, len(jobs))
+    top_jobs = jobs[:top_n]
+    for i, j in enumerate(top_jobs):
+        j["rank"] = i + 1
+
+    _print_top_jobs(top_jobs)
+
+    to_save = [{
+        "region": j["region"], "job_title": j.get("job_title", "未知"),
+        "view_count": j.get("view_count", 0), "rank": j["rank"], "url": j.get("url", page.url),
+    } for j in top_jobs]
+    storage.save_jobs(to_save)
+    print(f"\n💾 已保存 {len(to_save)} 条")
+
+    return top_jobs
+
+
+# ========== 调试工具 ==========
+
+async def _save_debug_html_async(page: Page, suffix: str = ""):
+    """异步保存页面文本 + HTML 结构"""
+    try:
+        text = await page.evaluate(
+            "() => (document.body ? document.body.innerText : '') || ''"
+        )
+        # 也获取 HTML 结构（截取前 8000 字符）
+        html = await page.evaluate("""
+            () => {
+                const main = document.querySelector('main, [class*=\"content\"], [class*=\"main\"], #app');
+                const el = main || document.body;
+                return el ? el.innerHTML.substring(0, 8000) : '';
+            }
+        """)
+        debug_path = PROJECT_ROOT / "data" / f"page_html_snippet{suffix}.txt"
+        debug_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(debug_path, "w", encoding="utf-8") as f:
+            f.write(f"URL: {page.url}\nText length: {len(text)}\n\n")
+            f.write("=== INNER TEXT ===\n")
+            f.write(text[:3000])
+            f.write("\n\n=== HTML STRUCTURE ===\n")
+            f.write(html[:5000])
+    except Exception:
+        pass
+
+
+# ========== SPA 等待 ==========
+
+async def _wait_for_spa_ready(page: Page, timeout: int = 20) -> bool:
+    """等待 SPA 渲染：loading 消失 + 有内容"""
+    for i in range(timeout * 2):
+        try:
+            ok = await page.evaluate("""
+                () => {
+                    // 检查常见 loading 元素
+                    const selectors = ['.page-loading', '.loading', '[class*="loading"]', '[class*="spin"]'];
+                    for (const sel of selectors) {
+                        const el = document.querySelector(sel);
+                        if (el && window.getComputedStyle(el).display !== 'none') return false;
+                    }
+                    // 检查是否有有意义的内容（文字 > 100 字符）
+                    const text = document.body ? document.body.innerText || '' : '';
+                    return text.length > 100;
+                }
+            """)
+            if ok:
+                print(f"   ✅ SPA 就绪 ({i*0.5:.0f}s)")
+                return True
+        except Exception:
+            pass
+        await asyncio.sleep(0.5)
+
+    # 即使超时也检查当前状态
+    try:
+        text_len = await page.evaluate(
+            "() => document.body ? document.body.innerText.length : 0"
+        )
+        print(f"   ⚠️ SPA 超时 ({timeout}s), 当前文本长度: {text_len}")
+    except Exception:
+        print(f"   ⚠️ SPA 超时 ({timeout}s)")
+    return False
+
+
+# ========== API 多端点提取 ==========
+
+async def _try_api_multi(page: Page, config: dict) -> list[dict]:
+    """尝试多个 BOSS API 端点获取岗位列表"""
+    endpoints = [
+        # 招聘端职位列表
+        "/wapi/zprecruit/position/list?page=1&pageSize=50&status=1",
+        "/wapi/zprecruit/position/list?page=1&pageSize=50",
+        "/wapi/zprecruit/job/list?page=1&pageSize=50",
+        "/wapi/zprecruit/home/index/guess?page=1&pageSize=50",
+        # 牛人推荐端的 position
+        "/wapi/zpgeek/chat/position/list?page=1&pageSize=50",
+        # 另一个可能的端点
+        "/wapi/zprecruit/chat/job/list?page=1&pageSize=50",
+        "/wapi/zprecruit/recruit/job/list?page=1&pageSize=50",
+    ]
+
+    for ep in endpoints:
+        try:
+            result = await page.evaluate("""
+                async ([url]) => {
+                    try {
+                        const resp = await fetch(url, {
+                            credentials: 'include',
+                            headers: {
+                                'Accept': 'application/json, text/plain, */*',
+                                'X-Requested-With': 'XMLHttpRequest',
+                                'Referer': location.href,
+                            }
+                        });
+                        const text = await resp.text();
+                        try {
+                            const data = JSON.parse(text);
+                            return { ok: data.code === 0, data: data };
+                        } catch(e) {
+                            return { ok: false, error: 'parse error: ' + text.substring(0,100) };
+                        }
+                    } catch(e) {
+                        return { ok: false, error: e.message };
+                    }
+                }
+            """, [f"https://www.zhipin.com{ep}"])
+
+            if result.get("ok") and result.get("data"):
+                jobs = _parse_api_response(result["data"])
+                if jobs:
+                    print(f"   ✅ API 端点命中: {ep}")
+                    return jobs
+                else:
+                    print(f"   🔍 API {ep} 返回成功但解析为空")
+            else:
+                err = result.get("error", "未知")
+                print(f"   🔍 {ep}: {err[:80]}")
+        except Exception as e:
+            print(f"   🔍 {ep}: 异常 {e}")
+            continue
+
+    return []
+
+
+def _parse_api_response(data: dict) -> list[dict]:
+    """解析 API 响应，提取岗位列表"""
+    zp = data.get("zpData", data)
+    items = zp.get("list") or zp.get("positionList") or zp.get("jobList") or zp.get("items") or zp.get("data") or []
+
+    if isinstance(items, dict):
+        items = items.get("list") or items.get("items") or []
+
+    if not isinstance(items, list):
+        return []
+
+    jobs = []
+    for item in items:
+        region = (item.get("cityName") or item.get("areaName") or
+                  item.get("city") or item.get("areaDistrict") or "")
+        title = (item.get("positionName") or item.get("jobName") or
+                 item.get("title") or item.get("name") or "")
+        views = (item.get("viewCount") or item.get("pv") or
+                 item.get("visitCount") or item.get("view") or 0)
+
+        if region or title:
+            jobs.append({
+                "region": str(region),
+                "job_title": str(title) if title else "未知岗位",
+                "view_count": int(views) if views else 0,
+            })
+
+    return jobs
+
+
+# ========== 文本解析（兜底方案1）==========
+
+async def _extract_from_full_text(page: Page) -> list[dict]:
+    """从整个页面的可见文本中解析岗位数据"""
+    # 先保存调试文本
+    try:
+        text = await page.evaluate("() => document.body ? (document.body.innerText || '') : ''")
+    except Exception:
+        return []
+
+    if len(text) < 100:
+        print(f"   ⚠️ 页面文本太短 ({len(text)} 字符)")
+        return []
+
+    # 保存调试文件
+    try:
+        debug_path = PROJECT_ROOT / "data" / "page_html_snippet.txt"
+        debug_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(debug_path, "w", encoding="utf-8") as f:
+            f.write(f"URL: {page.url}\nText length: {len(text)}\n\n{text[:5000]}")
+    except Exception:
+        pass
+
+    lines = [l.strip() for l in text.split("\n") if l.strip()]
+    jobs = _parse_job_lines(lines)
+
+    # 如果没解析到，打印一些文本帮助调试
+    if not jobs:
+        print(f"   页面文本 ({len(text)} 字符), {len(lines)} 行, 前20行:")
+        for i, line in enumerate(lines[:20]):
+            print(f"     [{i}] {line[:100]}")
+        print(f"   ...(共 {len(lines)} 行)")
+
+    return jobs
+
+
+def _parse_job_lines(lines: list[str]) -> list[dict]:
+    """从文本行中解析岗位"""
+    jobs = []
+    view_pattern = re.compile(r'(\d+(?:\.\d+)?)\s*万?\s*(?:人?看[过]?|次?查看|浏览)')
+
+    for i, line in enumerate(lines):
+        # 检查是否包含城市名
+        city = None
+        for c in CITIES:
+            if c in line:
+                city = c
+                break
+        if not city:
+            continue
+
+        # 检查是否包含浏览量
+        vm = view_pattern.search(line)
+        views = 0
+        if vm:
+            num = float(vm.group(1))
+            views = int(num * 10000) if "万" in vm.group(0) else int(num)
+
+        title = line.replace(city, "").strip()
+        # 去除浏览量部分
+        title = view_pattern.sub("", title).strip()
+        if not title:
+            title = lines[i - 1].strip() if i > 0 else "未知岗位"
+
+        jobs.append({
+            "region": city,
+            "job_title": title[:60],
+            "view_count": views,
+        })
+
+    return jobs
+
+
+# ========== 通用 DOM 扫描（兜底方案2）==========
+
+async def _scroll_full(page: Page, config: dict):
+    """安全滚动全页"""
+    pause = config.get("search", {}).get("page_scroll_pause", 2.0)
+    for _ in range(10):
+        prev = await page.evaluate("() => document.body ? document.body.innerText.length : 0")
+        try:
+            await page.evaluate("() => { if(document.body) window.scrollTo(0, document.body.scrollHeight); }")
+        except Exception:
+            break
+        await asyncio.sleep(pause)
+        cur = await page.evaluate("() => document.body ? document.body.innerText.length : 0")
+        if cur == prev:
+            break
+
+
+async def _extract_generic_dom(page: Page) -> list[dict]:
+    """最通用 DOM 扫描：所有有链接的块级元素"""
+    try:
+        raw = await page.evaluate("""
+            () => {
+                const results = [];
+                // 扫描所有 <a> 标签（岗位通常可点击）
+                document.querySelectorAll('a[href]').forEach(a => {
+                    const text = (a.innerText || '').trim();
+                    if (text.length > 5 && text.length < 200) {
+                        results.push({ text, href: a.getAttribute('href') });
+                    }
+                });
+                // 也扫描所有 <li>
+                document.querySelectorAll('li').forEach(li => {
+                    const text = (li.innerText || '').trim();
+                    if (text.length > 10 && text.length < 500) {
+                        results.push({ text, href: '' });
+                    }
+                });
+                return results;
+            }
+        """)
+
+        jobs = []
+        for item in raw:
+            text = item.get("text", "")
+            jobs.extend(_parse_job_lines([text]))
+
+        # 去重
+        seen = set()
+        unique = []
+        for j in jobs:
+            key = f"{j['region']}|{j['job_title']}"
+            if key not in seen:
+                seen.add(key)
+                unique.append(j)
+        return unique
+
+    except Exception:
+        return []
+
+
+# ========== 辅助 ==========
+
+# ========== 侧边栏交互 ==========
+
+async def _click_sidebar_job_manage(page: Page) -> bool:
+    """在 BOSS SPA 侧边栏中点击「职位管理」，并等待职位列表加载完成"""
+    selectors = [
+        "text=职位管理",
+        "a:has-text('职位管理')",
+        "li:has-text('职位管理')",
+        "span:has-text('职位管理')",
+        "div:has-text('职位管理')",
+        "[class*='menu']:has-text('职位管理')",
+        "[class*='sidebar']:has-text('职位管理')",
+        "[class*='nav']:has-text('职位管理')",
+        "[class*='tab']:has-text('职位管理')",
+    ]
+    for sel in selectors:
+        try:
+            el = await page.wait_for_selector(sel, timeout=3000)
+            if el:
+                # 用 JS click 更隐蔽
+                await el.evaluate("el => el.click()")
+                print(f"   ✅ 点击成功: {sel}")
+                await asyncio.sleep(2)
+                if await _wait_for_job_list(page):
+                    return True
+                # 如果加载超时，尝试直接 URL 导航
+                print("   尝试直接 URL 导航...")
+                try:
+                    await page.goto("https://www.zhipin.com/web/chat/job/list", wait_until="domcontentloaded", timeout=15000)
+                    await asyncio.sleep(3)
+                    if await _wait_for_job_list(page):
+                        return True
+                except Exception:
+                    pass
+                return False
+        except Exception:
+            continue
+
+    # 兜底：直接 URL 导航
+    print("   侧边栏点击失败，尝试直接 URL 导航...")
+    try:
+        await page.goto("https://www.zhipin.com/web/chat/job/list", wait_until="domcontentloaded", timeout=15000)
+        await asyncio.sleep(3)
+        return await _wait_for_job_list(page)
+    except Exception:
+        pass
+
+    print("   ⚠️ 无法进入职位管理页面")
+    return False
+
+
+async def _wait_for_job_list(page: Page, timeout: int = 20) -> bool:
+    """等待职位列表加载完成（不再显示'加载中'，且内容充足）"""
+    for i in range(timeout * 2):
+        try:
+            ok = await page.evaluate("""
+                () => {
+                    const text = document.body ? document.body.innerText || '' : '';
+                    // 检查是否还在加载中
+                    if (text.includes('加载中') && text.length < 50) return false;
+                    // 检查是否有职位列表内容（至少包含一些岗位相关文字）
+                    if (text.length > 200) return true;
+                    // 如果 URL 包含 job/list，看有没有表格/列表
+                    const hasTable = !!document.querySelector('table, [class*="table"], [class*="list"], [class*="card"]');
+                    if (hasTable && text.length > 100) return true;
+                    return false;
+                }
+            """)
+            if ok:
+                print(f"   ✅ 职位列表加载完成 ({i*0.5:.0f}s, URL: {page.url})")
+                return True
+        except Exception:
+            pass
+        await asyncio.sleep(0.5)
+    print(f"   ⚠️ 职位列表加载超时 ({timeout}s)")
+    return False
+
+
+# ========== 安全滚动 ==========
+
+async def _safe_scroll(page: Page):
+    """安全滚动，处理页面跳转"""
+    for _ in range(5):
+        try:
+            await page.evaluate("window.scrollBy(0, 500)")
+            await asyncio.sleep(1)
+        except Exception:
+            break
+
+
+def _print_diagnostic(page: Page):
+    """打印诊断信息"""
+    print("⚠️  未提取到岗位数据。")
+    print("   诊断建议：")
+    print(f"   当前 URL: {page.url}")
+    print("   1. 确认浏览器页面有岗位列表可见")
+    print("   2. F12 → Network → 搜索 'position' 或 'list' → 查看 API 响应")
+    print("   3. 查看 data/page_html_snippet.txt 了解页面实际文本内容")
+    print("   4. 检查是否招聘端页面结构已改版")
+
+
+def _print_top_jobs(jobs):
+    print(f"\n{'='*60}")
+    print(f"🏆 Top {len(jobs)} 岗位")
+    print(f"{'='*60}")
+    print(f"{'排名':<6}{'地区':<14}{'岗位名':<24}{'浏览量':>10}")
+    print("-" * 56)
+    for j in jobs:
+        print(f"#{j['rank']:<5}{j['region']:<14}{j['job_title'][:22]:<24}{j['view_count']:>10}")
+    print(f"{'='*60}")

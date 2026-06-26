@@ -1,0 +1,281 @@
+"""
+浏览器管理 v2.5 — 独立启动 Chrome + CDP 连接
+============================================
+核心策略: subprocess 启动真正的 Chrome（非 Playwright），再通过 CDP 连接操控。
+这样 BOSS 看到的是 100% 真实的浏览器，无法检测自动化。
+"""
+
+import os, json, sys, asyncio, subprocess, socket, time
+from pathlib import Path
+from typing import Optional
+from urllib.request import urlopen
+from playwright.async_api import async_playwright, Browser, BrowserContext, Page
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+SESSION_FILE = PROJECT_ROOT / "data" / "session.json"
+
+
+def _resolve_session_path(config_path: str) -> str:
+    if os.path.isabs(config_path):
+        return config_path
+    return str(PROJECT_ROOT / config_path)
+
+
+def _log(msg):
+    print(msg)
+    sys.stdout.flush()
+
+
+PRELOAD_STEALTH = """
+Object.defineProperty(navigator, 'webdriver', { get: () => false });
+if (!window.chrome) { window.chrome = {}; }
+if (!window.chrome.runtime) { window.chrome.runtime = {}; }
+"""
+
+
+def _find_chrome() -> Optional[str]:
+    """查找系统上的 Chrome 或 Edge"""
+    candidates = []
+    if sys.platform == "win32":
+        for base in [
+            os.environ.get("PROGRAMFILES", "C:\\Program Files"),
+            os.environ.get("PROGRAMFILES(X86)", "C:\\Program Files (x86)"),
+            os.environ.get("LOCALAPPDATA", ""),
+        ]:
+            if not base:
+                continue
+            for sub in [
+                "Google\\Chrome\\Application\\chrome.exe",
+                "Google\\Chrome SxS\\Application\\chrome.exe",
+                "Microsoft\\Edge\\Application\\msedge.exe",
+            ]:
+                p = os.path.join(base, sub)
+                if os.path.exists(p):
+                    candidates.append(p)
+    else:
+        for p in [
+            "/usr/bin/google-chrome", "/usr/bin/chromium-browser", "/usr/bin/chromium",
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        ]:
+            if os.path.exists(p):
+                candidates.append(p)
+
+    return candidates[0] if candidates else None
+
+
+def _find_free_port(start=9222, end=9240):
+    for port in range(start, end + 1):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        if sock.connect_ex(('127.0.0.1', port)) != 0:
+            sock.close()
+            return port
+        sock.close()
+    return None
+
+
+def _wait_for_cdp(port, timeout=15):
+    """等待 CDP 端口就绪"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            resp = urlopen(f"http://127.0.0.1:{port}/json/version", timeout=1)
+            data = json.loads(resp.read())
+            if data.get("webSocketDebuggerUrl"):
+                return data
+        except Exception:
+            pass
+        time.sleep(0.5)
+    return None
+
+
+async def _launch_chrome_and_connect(pw, config: dict):
+    """
+    独立启动 Chrome（subprocess），然后 CDP 连接。
+    这是唯一能彻底绕过 BOSS 反爬的方式。
+    """
+    chrome_path = _find_chrome()
+    if not chrome_path:
+        _log("❌ 未找到 Chrome/Edge，请安装 Chrome 浏览器")
+        return None
+
+    port = _find_free_port()
+    if not port:
+        _log("❌ 无可用端口")
+        return None
+
+    user_data_dir = str(PROJECT_ROOT / "data" / "chrome_profile")
+    os.makedirs(user_data_dir, exist_ok=True)
+
+    _log(f"🚀 启动独立 Chrome: {os.path.basename(chrome_path)}")
+    _log(f"   用户目录: {user_data_dir}")
+    _log(f"   调试端口: {port}")
+
+    try:
+        # 关键: subprocess 独立启动，Playwright 完全不参与 Chrome 的启动过程
+        subprocess.Popen(
+            [
+                chrome_path,
+                f"--remote-debugging-port={port}",
+                f"--user-data-dir={user_data_dir}",
+                "--window-size=1440,900",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-background-networking",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception as e:
+        _log(f"❌ 启动失败: {e}")
+        return None
+
+    # 等待 Chrome 启动
+    _log("⏳ 等待 Chrome 启动...")
+    cdp_info = _wait_for_cdp(port, timeout=20)
+    if not cdp_info:
+        _log("❌ Chrome 启动超时")
+        return None
+
+    # CDP 连接
+    try:
+        browser = await pw.chromium.connect_over_cdp(f"http://127.0.0.1:{port}")
+        _log("✅ CDP 连接成功（真实 Chrome，零自动化指纹）")
+        return browser
+    except Exception as e:
+        _log(f"❌ CDP 连接失败: {e}")
+        return None
+
+
+async def launch_browser(config: dict) -> tuple[Browser, BrowserContext, Page]:
+    cfg = config.get("browser", {})
+    pw = await async_playwright().start()
+    headless = cfg.get("headless", False)
+    sp = _resolve_session_path(cfg.get("session_file", str(SESSION_FILE)))
+
+    if headless:
+        raise RuntimeError("BOSS 需要非 headless 模式")
+
+    # ===== 方案A: 配置了 CDP URL → 直接连接 =====
+    cdp_url = cfg.get("cdp_url", "").strip()
+    if cdp_url:
+        _log(f"🔗 CDP: {cdp_url}")
+        browser = await pw.chromium.connect_over_cdp(cdp_url)
+        ctx = browser.contexts[0] if browser.contexts else await browser.new_context(viewport={"width": 1440, "height": 900})
+        await ctx.add_init_script(PRELOAD_STEALTH)  # 先注入反检测，再创建页面
+        page = await ctx.new_page()
+        _log("✅ CDP 就绪")
+        return browser, ctx, page
+
+    # ===== 方案B: 已有 Chrome 调试端口 → 直接连接 =====
+    for port in range(9222, 9231):
+        try:
+            resp = urlopen(f"http://127.0.0.1:{port}/json/version", timeout=1)
+            if json.loads(resp.read()).get("webSocketDebuggerUrl"):
+                _log(f"🔗 已有 Chrome 端口: {port}")
+                browser = await pw.chromium.connect_over_cdp(f"http://127.0.0.1:{port}")
+                ctx = browser.contexts[0] if browser.contexts else await browser.new_context(viewport={"width": 1440, "height": 900})
+                await ctx.add_init_script(PRELOAD_STEALTH)
+                page = await ctx.new_page()
+                _log("✅ 就绪")
+                return browser, ctx, page
+        except Exception:
+            continue
+
+    # ===== 方案C: 自动启动 Chrome + CDP（推荐路径）=====
+    browser = await _launch_chrome_and_connect(pw, config)
+    if browser:
+        # 恢复 session
+        if os.path.exists(sp):
+            try:
+                ctx = await browser.new_context(
+                    storage_state=sp,
+                    viewport={"width": 1440, "height": 900},
+                )
+                _log("📂 session 已恢复")
+            except Exception:
+                os.remove(sp)
+                ctx = await browser.new_context(viewport={"width": 1440, "height": 900})
+        else:
+            ctx = await browser.new_context(viewport={"width": 1440, "height": 900})
+
+        await ctx.add_init_script(PRELOAD_STEALTH)
+        page = await ctx.new_page()
+        _log("✅ 真实 Chrome + CDP 模式就绪")
+        return browser, ctx, page
+
+    # ===== 方案D: Playwright 启动（最后回退）=====
+    _log("⚠️ 回退到 Playwright 启动模式")
+
+    for channel in ["chrome", "msedge", None]:
+        try:
+            opts = {
+                "headless": headless,
+                "channel": channel,
+                "args": [
+                    "--window-size=1440,900",
+                    "--disable-blink-features=AutomationControlled",
+                    "--no-sandbox",
+                ]
+            }
+            browser = await pw.chromium.launch(**opts)
+            _log(f"✅ 浏览器: {channel or 'chromium'}")
+            break
+        except Exception:
+            if channel is None:
+                raise
+            continue
+
+    if os.path.exists(sp):
+        try:
+            ctx = await browser.new_context(storage_state=sp, viewport={"width": 1440, "height": 900})
+            _log("📂 session")
+        except Exception:
+            os.remove(sp)
+            ctx = await browser.new_context(viewport={"width": 1440, "height": 900})
+    else:
+        ctx = await browser.new_context(viewport={"width": 1440, "height": 900})
+
+    page = await ctx.new_page()
+    _log("✅ 就绪")
+    return browser, ctx, page
+
+
+async def save_session(context: BrowserContext, path: Optional[str] = None):
+    p = path or str(SESSION_FILE)
+    Path(p).parent.mkdir(parents=True, exist_ok=True)
+    try:
+        s = await context.storage_state()
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(s, f, ensure_ascii=False, indent=2)
+        _log(f"💾 session ({len(s.get('cookies',[]))} cookies)")
+    except Exception as e:
+        _log(f"⚠️ 保存失败: {e}")
+
+
+async def close_browser(browser: Browser):
+    try:
+        await browser.close()
+    except Exception:
+        pass
+
+
+async def wait_for_page_ready(page: Page, timeout: int = 15) -> bool:
+    for _ in range(timeout * 2):
+        try:
+            if await page.evaluate("() => !!document.body && document.body.children.length>0"):
+                return True
+        except Exception:
+            pass
+        await asyncio.sleep(0.5)
+    return False
+
+
+async def safe_navigate(page: Page, url: str, timeout: int = 30000) -> bool:
+    try:
+        await page.goto(url, wait_until="load", timeout=timeout)
+        await asyncio.sleep(2)
+        return True
+    except Exception as e:
+        _log(f"   ⚠️ 导航失败: {e}")
+        return False

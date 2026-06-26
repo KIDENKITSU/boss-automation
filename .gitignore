@@ -1,0 +1,29 @@
+# Local runtime
+.venv/
+__pycache__/
+*.py[cod]
+
+# Runtime data and logs may contain account/session/candidate data
+data/
+logs/
+exports/
+*.db
+*.sqlite
+*.sqlite3
+*.log
+
+# Browser/session artifacts
+session*.json
+cookies*.json
+storage_state*.json
+*.har
+
+# Local editor/system files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Keep packaged fixed releases
+!releases/
+!releases/**
