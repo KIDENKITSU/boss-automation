@@ -1,0 +1,3265 @@
+const STATE_KEY = "favoriteHelperState";
+const EXT_VERSION = "0.6.12";
+const DEFAULT_LIVE_LIMIT = 10;
+
+const LIVE_FILTER_CONFIG = {
+  maxPages: 1,
+  maxDomScrolls: 8,
+  maxAge: 45,
+  educationKeywords: [
+    "统招", "全日制", "本科", "学士", "硕士", "博士", "研究生", "MBA", "EMBA"
+  ],
+  englishKeywords: [
+    "英语六级", "CET-6", "CET6", "大学英语六级", "英语四级", "专四", "专八",
+    "TEM-4", "TEM-8", "英语专业八级", "英语专业四级", "雅思", "IELTS",
+    "托福", "TOEFL", "BEC", "商务英语", "PTE", "多邻国", "Duolingo",
+    "中级口译", "高级口译", "口译", "翻译资格", "CATTI", "留学", "海归",
+    "海外", "国外", "英语专业", "英文专业", "翻译专业", "商务英语专业",
+    "英语母语", "全英文", "双语"
+  ],
+  scoreThresholds: {
+    "雅思": 6.0,
+    "IELTS": 6.0,
+    "托福": 85,
+    "TOEFL": 85,
+    "PTE": 60,
+    "多邻国": 105,
+    "Duolingo": 105,
+    "六级": 425,
+    "CET-6": 425,
+    "CET6": 425
+  }
+};
+
+const DEFAULT_STATE = {
+  version: EXT_VERSION,
+  running: false,
+  stopped: false,
+  status: "idle",
+  message: "等待导入",
+  total: 0,
+  done: 0,
+  success: 0,
+  failed: 0,
+  pending: 0,
+  blocked: false,
+  currentName: "",
+  logs: []
+};
+
+let stopRequested = false;
+
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (!message || !message.type) return false;
+
+  if (message.type === "GET_STATE") {
+    getState().then((state) => {
+      sendResponse({ ...state, runtimeVersion: EXT_VERSION });
+    });
+    return true;
+  }
+
+  if (message.type === "STOP") {
+    stopRequested = true;
+    appendLog("收到停止请求");
+    patchState({ stopped: true, status: "stopping", message: "正在停止" }).then(sendResponse);
+    return true;
+  }
+
+  if (message.type === "LIVE_PROGRESS") {
+    updateLiveProgress(message.data || {}).then(sendResponse).catch((error) => {
+      sendResponse({ ok: false, error: error && error.message ? error.message : String(error) });
+    });
+    return true;
+  }
+
+  if (message.type === "DIAGNOSE") {
+    diagnoseActivePage().then(sendResponse).catch(async (error) => {
+      const text = error && error.message ? error.message : String(error);
+      await appendLog(`诊断异常: ${text}`);
+      sendResponse({ ok: false, error: text });
+    });
+    return true;
+  }
+
+  if (message.type === "START") {
+    const items = Array.isArray(message.items) ? message.items : [];
+    runQueue(items).then(sendResponse).catch(async (error) => {
+      const text = error && error.message ? error.message : String(error);
+      await patchState({
+        running: false,
+        status: "error",
+        blocked: true,
+        message: text
+      });
+      sendResponse({ ok: false, error: text });
+    });
+    return true;
+  }
+
+  if (message.type === "START_LIVE") {
+    const limit = Number(message.limit || DEFAULT_LIVE_LIMIT) || DEFAULT_LIVE_LIMIT;
+    runLiveRecommend(limit).then(sendResponse).catch(async (error) => {
+      const text = error && error.message ? error.message : String(error);
+      await patchState({
+        running: false,
+        status: "error",
+        blocked: true,
+        message: text
+      });
+      sendResponse({ ok: false, error: text });
+    });
+    return true;
+  }
+
+  return false;
+});
+
+async function runQueue(items) {
+  if (!items.length) {
+    await patchState({ ...DEFAULT_STATE, status: "empty", message: "候选人列表为空" });
+    return { ok: false, error: "empty" };
+  }
+
+  stopRequested = false;
+  await patchState({
+    ...DEFAULT_STATE,
+    running: true,
+    status: "running",
+    message: "运行中",
+    total: items.length,
+    logs: []
+  });
+  await appendLog(`开始处理 ${items.length} 个候选人`);
+  await appendLog(`扩展版本 ${EXT_VERSION}`);
+
+  const tab = await getActiveBossTab();
+  if (!tab || tab.id == null) {
+    await blockRun("请先打开一个 BOSS 招聘端标签页");
+    return { ok: false, error: "no_boss_tab" };
+  }
+
+  for (let index = 0; index < items.length; index += 1) {
+    if (stopRequested) {
+      await patchState({ running: false, stopped: true, status: "stopped", message: "已停止" });
+      return { ok: true, stopped: true };
+    }
+
+    const item = items[index] || {};
+    const name = item.name || `候选人 ${index + 1}`;
+    const url = favoriteEntryUrl(item);
+    if (!url) {
+      await appendLog(`${name}: 缺少详情链接，跳过`);
+      await increment({ done: 1, failed: 1 });
+      continue;
+    }
+
+    await patchState({ currentName: name, message: `打开 ${name}` });
+    await appendLog(`${name}: 打开${item.recommendUrl ? "推荐列表" : "详情页"}`);
+
+    try {
+      await chrome.tabs.update(tab.id, { url, active: true });
+      await waitForTabComplete(tab.id, 25000);
+      await delay(1800);
+      if (stopRequested) {
+        await patchState({ running: false, stopped: true, status: "stopped", message: "已停止" });
+        return { ok: true, stopped: true };
+      }
+
+      const active = await chrome.tabs.get(tab.id);
+      await appendLog(`${name}: 当前页面 ${shortUrl(active.url || "")}`);
+
+      const results = await chrome.scripting.executeScript({
+        target: { tabId: tab.id, allFrames: true },
+        func: favoriteInPage,
+        args: [item]
+      });
+      const value = pickFrameResult(results, "favorite");
+
+      if (value.blocked) {
+        await blockRun(`${name}: ${value.reason || "页面需要人工处理"}`);
+        return { ok: false, blocked: true, reason: value.reason };
+      }
+
+      if (value.ok) {
+        await appendLog(`${name}: 收藏成功${value.method ? ` (${value.method})` : ""}`);
+        if (value.detail) await appendLog(`${name}: ${value.detail}`);
+        await increment({ done: 1, success: 1 });
+      } else if (value.pendingVerify) {
+        await appendLog(`${name}: 待核验 - ${value.reason || "接口返回成功但页面未确认"}`);
+        if (value.detail) await appendLog(`${name}: ${value.detail}`);
+        await increment({ done: 1, pending: 1 });
+      } else {
+        await appendLog(`${name}: 收藏失败 - ${value.reason || "未找到确认态"}`);
+        if (value.detail) await appendLog(`${name}: ${value.detail}`);
+        await increment({ done: 1, failed: 1 });
+      }
+
+      await delay(2600 + Math.floor(Math.random() * 1800));
+    } catch (error) {
+      await appendLog(`${name}: 异常 - ${error && error.message ? error.message : String(error)}`);
+      await increment({ done: 1, failed: 1 });
+    }
+  }
+
+  const state = await getState();
+  await patchState({
+    running: false,
+    status: "done",
+    message: `完成：成功 ${state.success}，待核验 ${state.pending}，失败 ${state.failed}`,
+    currentName: ""
+  });
+  await appendLog("队列完成");
+  return { ok: true };
+}
+
+async function runLiveRecommend(rawLimit) {
+  const limit = Math.max(1, Math.min(10, Number(rawLimit || DEFAULT_LIVE_LIMIT) || DEFAULT_LIVE_LIMIT));
+  stopRequested = false;
+  await patchState({
+    ...DEFAULT_STATE,
+    running: true,
+    status: "running",
+    message: "实时筛选中",
+    total: limit,
+    logs: []
+  });
+  await appendLog(`开始实时筛选并收藏 ${limit} 个候选人`);
+  await appendLog(`扩展版本 ${EXT_VERSION}`);
+
+  const tab = await getActiveBossTab();
+  if (!tab || tab.id == null) {
+    await blockRun("请先打开一个 BOSS 招聘端推荐页");
+    return { ok: false, error: "no_boss_tab" };
+  }
+
+  const active = await chrome.tabs.get(tab.id);
+  await appendLog(`实时模式页面 ${shortUrl(active.url || "")}`);
+
+  const frames = await getTabFrames(tab.id);
+  const recommendFrames = frames.filter((frame) => String(frame.url || "").includes("/web/frame/recommend"));
+  const frameSummary = frames
+    .slice(0, 6)
+    .map((frame) => `${frame.frameId}:${shortUrl(frame.url || "")}`)
+    .join(" | ");
+  await appendLog(`frame检测: ${frames.length} 个; 推荐frame ${recommendFrames.length}${frameSummary ? `; ${frameSummary}` : ""}`);
+
+  const target = recommendFrames.length
+    ? { tabId: tab.id, frameIds: recommendFrames.map((frame) => frame.frameId) }
+    : { tabId: tab.id, allFrames: true };
+  if (recommendFrames.length) {
+    try {
+      const probe = await chrome.scripting.executeScript({
+        target,
+        func: liveFrameProbe
+      });
+      await appendLog(`frame probe: ${summarizeProbeResults(probe)}`);
+    } catch (error) {
+      await appendLog(`frame probe失败: ${error && error.message ? error.message : String(error)}`);
+    }
+  }
+  let results = [];
+  let targetLabel = recommendFrames.length ? "recommendFrame" : "allFrames";
+  try {
+    results = await chrome.scripting.executeScript({
+      target,
+      func: liveFavoriteInRecommendPool,
+      args: [{ limit, filterConfig: LIVE_FILTER_CONFIG }]
+    });
+    await appendLog(`注入结果(${targetLabel}): ${summarizeInjectionResults(results)}`);
+  } catch (error) {
+    await appendLog(`注入失败(${targetLabel}): ${error && error.message ? error.message : String(error)}`);
+  }
+
+  let value = pickFrameResult(results, "live");
+  if (!value.liveMode && recommendFrames.length) {
+    targetLabel = "allFramesFallback";
+    try {
+      results = await chrome.scripting.executeScript({
+        target: { tabId: tab.id, allFrames: true },
+        func: liveFavoriteInRecommendPool,
+        args: [{ limit, filterConfig: LIVE_FILTER_CONFIG }]
+      });
+      await appendLog(`注入结果(${targetLabel}): ${summarizeInjectionResults(results)}`);
+      value = pickFrameResult(results, "live");
+    } catch (error) {
+      await appendLog(`注入失败(${targetLabel}): ${error && error.message ? error.message : String(error)}`);
+    }
+  }
+
+  if (!value.liveMode) {
+    await blockRun(`实时脚本没有返回有效结果: ${value.reason || value.error || "no_live_result"}`);
+    return { ok: false, error: value.reason || value.error || "no_live_result" };
+  }
+  if (value.liveMode) {
+    await appendLog(`实时选中frame: ${shortUrl(value.url || "") || "未知"}; 扫描 ${value.scanned || 0}; 符合 ${value.eligible || 0}`);
+  }
+
+  for (const line of value.logs || []) {
+    await appendLog(line);
+  }
+
+  if (value.blocked) {
+    await blockRun(value.reason || "页面需要人工处理");
+    return { ok: false, blocked: true, reason: value.reason };
+  }
+
+  const success = value.success || 0;
+  const failed = value.failed || 0;
+  const pending = value.pending || 0;
+  const done = value.done || (success + failed + pending);
+  await patchState({
+    running: false,
+    status: success > 0 ? "done" : "blocked",
+    blocked: success === 0,
+    message: `实时完成：成功 ${success}，待核验 ${pending}，失败 ${failed}`,
+    done,
+    success,
+    failed,
+    pending,
+    currentName: ""
+  });
+  await appendLog("实时队列完成");
+  return { ok: success > 0, ...value };
+}
+
+async function getTabFrames(tabId) {
+  try {
+    if (!chrome.webNavigation || !chrome.webNavigation.getAllFrames) return [];
+    const frames = await chrome.webNavigation.getAllFrames({ tabId });
+    return Array.isArray(frames) ? frames : [];
+  } catch (_) {
+    return [];
+  }
+}
+
+function summarizeInjectionResults(results) {
+  if (!Array.isArray(results)) return "非数组结果";
+  if (!results.length) return "0 个结果";
+  return results.map((item, index) => {
+    const frameId = item && item.frameId != null ? item.frameId : index;
+    const value = item && item.result;
+    if (!value) return `${frameId}: no_result`;
+    const bits = [
+      `${frameId}:`,
+      value.liveMode ? "live" : "result",
+      `ok=${value.ok ? 1 : 0}`,
+      `scan=${value.scanned ?? "-"}`,
+      `fit=${value.eligible ?? "-"}`,
+      value.blocked ? "blocked=1" : "",
+      value.isRecommendFrame ? "recommend=1" : "",
+      value.url ? shortUrl(value.url) : "",
+      value.reason ? `reason=${String(value.reason).slice(0, 80)}` : "",
+      value.error ? `error=${String(value.error).slice(0, 80)}` : ""
+    ].filter(Boolean);
+    return bits.join(" ");
+  }).join(" | ").slice(0, 1200);
+}
+
+function summarizeProbeResults(results) {
+  if (!Array.isArray(results)) return "非数组结果";
+  if (!results.length) return "0 个结果";
+  return results.map((item, index) => {
+    const frameId = item && item.frameId != null ? item.frameId : index;
+    const value = item && item.result;
+    if (!value) return `${frameId}: no_result`;
+    return `${frameId}: url=${shortUrl(value.url || "")} text=${value.textLength ?? "-"} cardLike=${value.cardLike ?? "-"} body=${value.hasBody ? 1 : 0}`;
+  }).join(" | ").slice(0, 800);
+}
+
+function liveFrameProbe() {
+  const body = document.body;
+  return {
+    url: location.href,
+    path: location.pathname,
+    hasBody: !!body,
+    textLength: body ? (body.innerText || "").length : 0,
+    cardLike: document.querySelectorAll("li,[class*='card'],[class*='geek'],[class*='recommend']").length
+  };
+}
+
+async function diagnoseActivePage() {
+  const tab = await getActiveBossTab();
+  if (!tab || tab.id == null) {
+    await appendLog("诊断失败: 没有 BOSS 标签页");
+    return { ok: false, error: "no_boss_tab" };
+  }
+
+  const results = await chrome.scripting.executeScript({
+    target: { tabId: tab.id, allFrames: true },
+    func: diagnoseCurrentPage
+  });
+  const value = pickFrameResult(results, "diagnose");
+  if (!value.ok) {
+    await appendLog(`诊断失败: ${value.error || "未知错误"}`);
+    return value;
+  }
+
+  await appendLog(`诊断: ${value.path} | ${value.pageKind} | 文本 ${value.textLength}`);
+  if (value.recommendProbe) {
+    await appendLog(`诊断: 推荐接口 ${value.recommendProbe}`);
+  }
+  if (value.blockers && value.blockers.length) {
+    await appendLog(`诊断: 页面阻断 ${value.blockers.join(", ")}`);
+  }
+  await appendLog(`诊断: 候选人详情区 ${value.hasCandidateScope ? "存在" : "未发现"}`);
+  if (value.favoriteLike && value.favoriteLike.length) {
+    await appendLog(`诊断: 收藏相关元素 ${value.favoriteLike.map((x) => x.text || x.selector).join(" / ")}`);
+  } else {
+    await appendLog("诊断: 未发现可信收藏按钮");
+  }
+  return value;
+}
+
+async function getActiveBossTab() {
+  const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (active && active.url && active.url.includes("zhipin.com")) return active;
+
+  const bossTabs = await chrome.tabs.query({ url: "https://www.zhipin.com/*" });
+  return bossTabs.find((tab) => tab.url && tab.url.includes("/web/chat/"))
+    || bossTabs.find((tab) => tab.url && tab.url.includes("/web/geek/"))
+    || bossTabs[0]
+    || null;
+}
+
+function waitForTabComplete(tabId, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      chrome.tabs.onUpdated.removeListener(listener);
+      reject(new Error("页面加载超时"));
+    }, timeoutMs);
+
+    function finish() {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(listener);
+      resolve();
+    }
+
+    function listener(updatedTabId, changeInfo) {
+      if (updatedTabId !== tabId || changeInfo.status !== "complete") return;
+      finish();
+    }
+
+    chrome.tabs.onUpdated.addListener(listener);
+    chrome.tabs.get(tabId).then((tab) => {
+      if (tab.status === "complete") finish();
+    }).catch(() => {});
+  });
+}
+
+function pickFrameResult(results, mode) {
+  const values = (Array.isArray(results) ? results : [])
+    .map((item) => item && item.result)
+    .filter(Boolean);
+  if (!values.length) {
+    return mode === "diagnose"
+      ? { ok: false, error: "no_result" }
+      : { ok: false, reason: "页面脚本没有返回结果" };
+  }
+
+  if (mode === "live") {
+    const liveValues = values.filter((value) => value && value.liveMode);
+    const withCards = liveValues
+      .filter((value) => (value.scanned || 0) > 0 || (value.eligible || 0) > 0 || value.success || value.failed || value.pending || value.done)
+      .sort((a, b) => ((b.eligible || 0) - (a.eligible || 0)) || ((b.scanned || 0) - (a.scanned || 0)));
+    const live = withCards[0]
+      || liveValues.find((value) => value.isRecommendFrame && !value.blocked)
+      || liveValues[0]
+      || values.find((value) => value.isRecommendFrame && !value.blocked);
+    if (live) return live;
+  }
+
+  const recommend = values.find((value) => value.isRecommendFrame)
+    || values.find((value) => value.pageKind === "推荐牛人frame")
+    || values.find((value) => value.url && value.url.includes("/web/frame/recommend"));
+  if (recommend) return recommend;
+
+  const useful = values.find((value) => value.ok || value.blocked || value.pendingVerify)
+    || values.find((value) => value.hasCandidateScope)
+    || values.find((value) => value.textLength > 200);
+  return useful || values[0];
+}
+
+async function getState() {
+  const data = await chrome.storage.local.get(STATE_KEY);
+  return { ...DEFAULT_STATE, ...(data[STATE_KEY] || {}) };
+}
+
+async function patchState(patch) {
+  const current = await getState();
+  const next = { ...current, ...patch, version: EXT_VERSION };
+  await chrome.storage.local.set({ [STATE_KEY]: next });
+  return next;
+}
+
+async function increment(delta) {
+  const current = await getState();
+  await patchState({
+    done: current.done + (delta.done || 0),
+    success: current.success + (delta.success || 0),
+    failed: current.failed + (delta.failed || 0),
+    pending: current.pending + (delta.pending || 0)
+  });
+}
+
+async function updateLiveProgress(data) {
+  const current = await getState();
+  if (!current.running || current.status !== "running") {
+    return { ok: true, skipped: true };
+  }
+
+  const readCount = (key, fallback) => {
+    const value = Number(data[key]);
+    return Number.isFinite(value) ? Math.max(0, Math.floor(value)) : fallback;
+  };
+  const total = Math.max(readCount("total", current.total || DEFAULT_LIVE_LIMIT), current.total || 0);
+  const done = Math.max(readCount("done", current.done || 0), current.done || 0);
+  const success = Math.max(readCount("success", current.success || 0), current.success || 0);
+  const failed = Math.max(readCount("failed", current.failed || 0), current.failed || 0);
+  const pending = Math.max(readCount("pending", current.pending || 0), current.pending || 0);
+  const message = typeof data.message === "string" && data.message
+    ? data.message
+    : `实时处理中 ${done}/${total || DEFAULT_LIVE_LIMIT}`;
+
+  const next = await patchState({
+    total: total || current.total || DEFAULT_LIVE_LIMIT,
+    done,
+    success,
+    failed,
+    pending,
+    currentName: typeof data.currentName === "string" ? data.currentName : current.currentName,
+    message,
+    status: "running"
+  });
+  return { ok: true, done: next.done, success: next.success, failed: next.failed, pending: next.pending };
+}
+
+async function appendLog(line) {
+  const current = await getState();
+  const logs = [...(current.logs || []), `${new Date().toLocaleTimeString()} ${line}`].slice(-100);
+  await patchState({ logs });
+}
+
+async function blockRun(message) {
+  await appendLog(`暂停: ${message}`);
+  await patchState({
+    running: false,
+    blocked: true,
+    status: "blocked",
+    message,
+    currentName: ""
+  });
+}
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function shortUrl(url) {
+  if (!url) return "";
+  try {
+    const u = new URL(url);
+    const qs = u.search ? `${u.search.slice(0, 80)}${u.search.length > 80 ? "..." : ""}` : "";
+    return `${u.pathname}${qs}`;
+  } catch (_) {
+    return url.slice(0, 120);
+  }
+}
+
+function favoriteEntryUrl(item) {
+  return item.recommendUrl || item.recommend_url || item.profileUrl || item.profile_url || "";
+}
+
+async function favoriteInPage(item) {
+  let navAborting = false;
+  try {
+    window.addEventListener("pagehide", () => { navAborting = true; }, { once: true });
+  } catch (_) {}
+
+  const name = item && item.name ? item.name : "未知候选人";
+  const url = location.href;
+  const isRecommendFrame = location.pathname.includes("/web/frame/recommend");
+  const blockers = detectBlockers();
+  if (!url.includes("zhipin.com")) {
+    return { ok: false, blocked: true, reason: `不是 BOSS 页面: ${url}` };
+  }
+  if (blockers.length) {
+    return { ok: false, blocked: true, reason: `页面需要人工处理: ${blockers.join(", ")}` };
+  }
+
+  const confirmed = findConfirmElement();
+  if (confirmed) {
+    return { ok: true, already: true, method: "页面已显示收藏态", detail: describeElement(confirmed) };
+  }
+
+  if (isRecommendPage()) {
+    const listResult = await favoriteInRecommendList(item);
+    if (listResult.ok || listResult.blocked) return listResult;
+    return listResult;
+  }
+
+  const apiResult = await favoriteByRecruitApi(item);
+  if (apiResult.blocked) return apiResult;
+  if (apiResult.ok) {
+    await sleep(1200);
+    if (navAborting) {
+      return {
+        ok: false,
+        pendingVerify: true,
+        reason: "接口返回成功后页面发生导航，未能验证",
+        detail: apiResult.detail || ""
+      };
+    }
+    const afterApiConfirm = findConfirmElement();
+    if (afterApiConfirm) {
+      return { ok: true, method: "页面接口+确认态", detail: `${apiResult.detail || ""}; ${describeElement(afterApiConfirm)}` };
+    }
+    return {
+      ok: false,
+      pendingVerify: true,
+      reason: "接口返回成功，但当前页面没有已收藏确认态",
+      detail: `${apiResult.detail || ""}; 页面=${pageKind()}`
+    };
+  }
+
+  if (!canUseDomFallback()) {
+    return {
+      ok: false,
+      reason: "当前页不是候选人详情区，已禁止 DOM 误点",
+      detail: `接口结果: ${apiResult.reason || "不可用"}; 页面=${pageKind()}; URL=${url}`
+    };
+  }
+
+  const button = findFavoriteButton();
+  if (!button) {
+    return {
+      ok: false,
+      reason: "未找到可信的候选人收藏按钮",
+      detail: `接口结果: ${apiResult.reason || "不可用"}; 页面=${pageKind()}; 候选人=${name}`
+    };
+  }
+
+  const clickedInfo = describeElement(button);
+  clickElement(button);
+
+  const domResult = await waitForConfirm();
+  if (domResult.ok) {
+    return { ...domResult, method: "DOM", detail: clickedInfo };
+  }
+  return { ...domResult, detail: `${clickedInfo}; 接口结果: ${apiResult.reason || "不可用"}` };
+
+  async function favoriteByRecruitApi(candidate) {
+    const parsed = parseCandidate(candidate);
+    if (!parsed.geekId || !parsed.securityId) {
+      return { ok: false, reason: "缺少 geekId/securityId" };
+    }
+
+    const attempts = uniqueAttempts([
+      { source: parsed.source || "recommend", jobId: parsed.jobId },
+      { source: "recommend", jobId: parsed.jobId },
+      { source: "0", jobId: parsed.jobId },
+      { source: "0", jobId: "" }
+    ]);
+    const zpToken = readCookie("bst");
+    let lastFailure = null;
+
+    for (const attempt of attempts) {
+      const form = new URLSearchParams();
+      form.set("geekId", parsed.geekId);
+      form.set("securityId", parsed.securityId);
+      form.set("source", attempt.source);
+      if (attempt.jobId) form.set("jobId", attempt.jobId);
+
+      try {
+        const resp = await fetch("/wapi/zprecruit/chat/favorite/add", {
+          method: "POST",
+          credentials: "include",
+          headers: {
+            "Accept": "application/json, text/plain, */*",
+            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+            "X-Requested-With": "XMLHttpRequest",
+            "Referer": location.href,
+            ...(zpToken ? { "zp_token": zpToken } : {})
+          },
+          body: form.toString()
+        });
+        const raw = await resp.text();
+        let data = null;
+        try { data = JSON.parse(raw); } catch (_) {}
+
+        if (!resp.ok) {
+          if (resp.status === 401 || resp.status === 403) {
+            return { ok: false, blocked: true, reason: `接口登录失效 HTTP ${resp.status}` };
+          }
+          lastFailure = { ok: false, reason: `接口 HTTP ${resp.status}`, detail: raw.slice(0, 200) };
+          continue;
+        }
+
+        const code = data && (data.code ?? (data.zpData && data.zpData.code));
+        const message = data && (data.message || data.msg || (data.zpData && (data.zpData.message || data.zpData.msg)) || "");
+        if (code === 0 || code === "0") {
+          return {
+            ok: true,
+            detail: `接口 code=0 source=${attempt.source}${attempt.jobId ? ` jobId=${attempt.jobId}` : ""}${message ? ` msg=${message}` : ""}`
+          };
+        }
+        if (/登录|登陆|认证|验证|captcha|token/i.test(message || raw)) {
+          return { ok: false, blocked: true, reason: `接口提示登录/验证问题: ${message || raw.slice(0, 100)}` };
+        }
+        lastFailure = {
+          ok: false,
+          reason: `接口业务失败 source=${attempt.source} code=${code ?? "?"}${message ? ` ${message}` : ""}`,
+          detail: raw.slice(0, 260)
+        };
+      } catch (error) {
+        lastFailure = { ok: false, reason: `接口异常: ${error && error.message ? error.message : String(error)}` };
+      }
+    }
+    return lastFailure || { ok: false, reason: "接口不可用" };
+  }
+
+  function parseCandidate(candidate) {
+    candidate = candidate || {};
+    const profileUrl = candidate.profileUrl || candidate.profile_url || "";
+    let params = new URLSearchParams();
+    try { params = new URL(profileUrl || location.href, location.href).searchParams; } catch (_) {}
+
+    const rawSource = params.get("source") || candidate.favoriteSource || candidate.source || "recommend";
+    const source = String(rawSource).includes("recommend") ? "recommend" : String(rawSource || "recommend");
+
+    return {
+      geekId: params.get("geekId") || candidate.geekId || candidate.encryptGeekId || "",
+      securityId: params.get("securityId") || candidate.securityId || "",
+      jobId: params.get("jobId") || candidate.bossJobId || candidate.recommendJobId || candidate.recommend_job_id || "",
+      source
+    };
+  }
+
+  function uniqueAttempts(attempts) {
+    const seen = new Set();
+    return attempts.filter((attempt) => {
+      const key = `${attempt.source}|${attempt.jobId || ""}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  }
+
+  async function favoriteInRecommendList(candidate) {
+    const parsed = parseCandidate(candidate);
+    const probe = await probeRecommendPool(parsed, candidate);
+    if (probe.blocked) return probe;
+    if (!probe.found) {
+      return {
+        ok: false,
+        reason: "推荐接口已找不到该候选人",
+        detail: probe.detail || `geekId=${parsed.geekId || "-"} name=${candidate.name || "-"}`
+      };
+    }
+    if (probe.page && !samePage(candidate.recommendPage, probe.page)) {
+      scrollRecommendListToTop();
+      await loadRecommendPage(probe.page);
+    }
+    const found = await findRecommendCard(parsed, candidate);
+    if (!found.card) {
+      return {
+        ok: false,
+        reason: "推荐列表未找到候选人卡片",
+        detail: `${probe.detail || ""}; ${found.detail || `geekId=${parsed.geekId || "-"} name=${candidate.name || "-"}`}`
+      };
+    }
+
+    const card = found.card;
+    const already = findConfirmElementIn(card);
+    if (already) {
+      return {
+        ok: true,
+        already: true,
+        method: "推荐列表已收藏",
+        detail: `${probe.detail || ""}; ${found.detail}; ${describeElement(already)}`
+      };
+    }
+
+    const button = findFavoriteButtonInCard(card);
+    if (!button) {
+      return {
+        ok: false,
+        reason: "候选人卡片内未找到可信收藏按钮",
+        detail: `${probe.detail || ""}; ${found.detail}`
+      };
+    }
+
+    const clickedInfo = describeElement(button);
+    clickElement(button);
+    const confirm = await waitForCardConfirm(card);
+    if (confirm.blocked) return confirm;
+    if (confirm.ok) {
+      return {
+        ok: true,
+        method: "推荐列表DOM",
+        detail: `${probe.detail || ""}; ${found.detail}; ${clickedInfo}`
+      };
+    }
+
+    return {
+      ok: false,
+      reason: confirm.reason || "点击后未看到已收藏确认态",
+      detail: `${probe.detail || ""}; ${found.detail}; ${clickedInfo}`
+    };
+  }
+
+  async function probeRecommendPool(parsed, candidate) {
+    const jobId = parsed.jobId || currentRecommendJobId();
+    if (!jobId) {
+      return { found: true, detail: "未取得推荐 jobId，跳过接口定位" };
+    }
+    const targetGeekId = String(parsed.geekId || "");
+    const targetName = String(candidate.name || "").trim();
+    const startPage = Number(candidate.recommendPage || 0) || 1;
+    const pages = uniquePages([startPage, 1, 2, 3, 4, 5, 6]);
+    let checked = 0;
+    let lastError = "";
+    let nearest = "";
+
+    for (const page of pages) {
+      const endpoint = `/wapi/zpjob/rec/geek/list?age=16,-1&activation=0&recentNotView=0&gender=0&exchangeResumeWithColleague=0&degree=0&intention=0&experience=0&salary=0&jobId=${encodeURIComponent(jobId)}&page=${page}&coverScreenMemory=0&cardType=0`;
+      try {
+        const resp = await fetch(endpoint, {
+          credentials: "include",
+          headers: {
+            "Accept": "application/json, text/plain, */*",
+            "X-Requested-With": "XMLHttpRequest",
+            "Referer": location.href
+          }
+        });
+        const raw = await resp.text();
+        let data = null;
+        try { data = JSON.parse(raw); } catch (_) {}
+        if (!resp.ok) {
+          if (resp.status === 401 || resp.status === 403) {
+            return { found: false, blocked: true, reason: `推荐接口登录失效 HTTP ${resp.status}` };
+          }
+          lastError = `p${page} HTTP ${resp.status}`;
+          continue;
+        }
+        const list = (((data || {}).zpData || {}).geekList) || [];
+        checked += list.length;
+        const names = [];
+        for (let i = 0; i < list.length; i += 1) {
+          const item = list[i] || {};
+          const card = item.geekCard || {};
+          const id = item.encryptGeekId || card.encryptGeekId || card.encGeekId || "";
+          const name = card.geekName || item.geekName || "";
+          if (names.length < 3 && name) names.push(name);
+          if ((targetGeekId && id === targetGeekId) || (targetName && name === targetName)) {
+            return {
+              found: true,
+              page,
+              index: i + 1,
+              detail: `推荐接口命中 p${page}#${i + 1} ${name || targetName}`
+            };
+          }
+        }
+        if (!nearest && names.length) nearest = `p${page}示例=${names.join("/")}`;
+        if (!list.length) break;
+        await sleep(250);
+      } catch (error) {
+        lastError = `p${page} ${error && error.message ? error.message : String(error)}`;
+      }
+    }
+
+    return {
+      found: false,
+      detail: `推荐接口检查 ${checked} 人未命中; ${nearest || lastError || "无列表数据"}`
+    };
+  }
+
+  function currentRecommendJobId() {
+    try {
+      const params = new URL(location.href).searchParams;
+      return params.get("jobid") || params.get("jobId") || "";
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function uniquePages(pages) {
+    const seen = new Set();
+    return pages.filter((page) => {
+      page = Number(page || 0);
+      if (!page || seen.has(page)) return false;
+      seen.add(page);
+      return true;
+    });
+  }
+
+  function samePage(a, b) {
+    if (!a || !b) return true;
+    return Number(a) === Number(b);
+  }
+
+  async function loadRecommendPage(page) {
+    if (!page || page <= 1) return;
+    for (let i = 1; i < page; i += 1) {
+      const clicked = clickNextRecommendPage();
+      if (!clicked) return;
+      await sleep(900 + Math.floor(Math.random() * 350));
+    }
+  }
+
+  function clickNextRecommendPage() {
+    const candidates = Array.from(document.querySelectorAll("button,a,li,span"))
+      .filter(isVisible)
+      .filter((el) => {
+        const label = elementLabel(el);
+        const cls = String(el.className || "");
+        if (/disabled|disable/.test(cls) || el.getAttribute("disabled") !== null) return false;
+        return /下一页|next|›|>/.test(label) || /next/.test(cls);
+      });
+    const btn = candidates[0];
+    if (!btn) return false;
+    clickElement(btn);
+    return true;
+  }
+
+  async function findRecommendCard(parsed, candidate) {
+    const deadline = Date.now() + 9000;
+    let rounds = 0;
+    let lastDetail = "";
+    while (Date.now() < deadline && rounds < 8) {
+      const result = scanRecommendCards(parsed, candidate);
+      if (result.card) return result;
+      lastDetail = result.detail || lastDetail;
+      scrollRecommendList();
+      await sleep(650 + Math.floor(Math.random() * 300));
+      rounds += 1;
+    }
+    return { card: null, detail: lastDetail || "扫描推荐列表后未命中" };
+  }
+
+  function scanRecommendCards(parsed, candidate) {
+    const roots = [
+      ...document.querySelectorAll("li, [class*='geek-card'], [class*='card-item'], [class*='card'], [class*='geek-item'], [class*='recommend-item']")
+    ].filter(isVisibleLoose);
+    const name = String(candidate.name || "").trim();
+    const geekId = String(parsed.geekId || "");
+    let best = null;
+    let bestScore = 0;
+    let scanned = 0;
+
+    for (const el of roots) {
+      const text = (el.innerText || el.textContent || "").trim();
+      if (text.length < 8 || text.length > 2500) continue;
+      if (isNavigationOrFilterElement(el)) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 180 || rect.height < 60) continue;
+      if (rect.height > Math.max(620, window.innerHeight * 0.82)) continue;
+      scanned += 1;
+      const html = el.outerHTML || "";
+      let score = 0;
+      if (name && text.includes(name)) score += 80;
+      if (geekId && html.includes(geekId)) score += 120;
+      if (/活跃|岁|本科|硕士|博士|经验|求职|期望|在线/.test(text)) score += 20;
+      if (/收藏|沟通|查看|简历/.test(text)) score += 10;
+      if (rect.width >= 240 && rect.height >= 80) score += 10;
+      score -= Math.max(0, Math.floor((rect.height - 240) / 40));
+      if (score > bestScore) {
+        best = el;
+        bestScore = score;
+      }
+    }
+
+    if (best && bestScore >= 90) {
+      best.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+      return {
+        card: best,
+        detail: `推荐卡片命中 score=${bestScore} text="${(best.innerText || "").replace(/\s+/g, " ").slice(0, 80)}"`
+      };
+    }
+    return { card: null, detail: `已扫描 ${scanned} 个候选卡片，最高分 ${bestScore}` };
+  }
+
+  function findFavoriteButtonInCard(card) {
+    const selectors = [
+      "button",
+      "a",
+      "span",
+      "i",
+      "svg",
+      "[class*='icon']",
+      "[class*='btn']",
+      "[role='button']",
+      "[title]",
+      "[aria-label]",
+      "[class*='favorite']",
+      "[class*='collect']",
+      "[class*='bookmark']",
+      "[class*='star']"
+    ];
+    const seen = new Set();
+    const candidates = [];
+    selectors.forEach((selector) => {
+      card.querySelectorAll(selector).forEach((el) => {
+        if (seen.has(el)) return;
+        seen.add(el);
+        if (!isVisible(el)) return;
+        if (isNavigationOrFilterElement(el)) return;
+        const label = elementLabel(el);
+        const className = String(el.className || "");
+        const title = String(el.getAttribute("title") || "");
+        const aria = String(el.getAttribute("aria-label") || "");
+        const rect = el.getBoundingClientRect();
+        const cardRect = card.getBoundingClientRect();
+        const positive = label === "收藏"
+          || title === "收藏"
+          || aria === "收藏"
+          || /收藏|感兴趣|关注/.test(`${label} ${title} ${aria}`)
+          || /favorite|collect|bookmark|star|follow|interest/i.test(className)
+          || (rect.width >= 12 && rect.width <= 64 && rect.height >= 12 && rect.height <= 64 && rect.left > cardRect.left + cardRect.width * 0.62);
+        const negative = /已收藏|取消收藏|查看全部|暂无|筛选|批量|职位/.test(label)
+          || /chat|talk|沟通|message|查看|detail|resume/i.test(`${label} ${title} ${aria} ${className}`)
+          || label.length > 16;
+        if (!positive || negative) return;
+        candidates.push({ el, score: scoreElement(el, rect, label, className) });
+      });
+    });
+    candidates.sort((a, b) => b.score - a.score);
+    return candidates[0] ? candidates[0].el : null;
+  }
+
+  function findConfirmElementIn(scope) {
+    const nodes = scope.querySelectorAll("button,a,span,div,[title],[aria-label]");
+    for (const el of nodes) {
+      if (!isVisible(el)) continue;
+      const label = elementLabel(el);
+      const title = String(el.getAttribute("title") || "");
+      const aria = String(el.getAttribute("aria-label") || "");
+      if (/^(已收藏|取消收藏)$/.test(label) || /已收藏|取消收藏/.test(`${title} ${aria}`)) {
+        return el;
+      }
+    }
+    return null;
+  }
+
+  async function waitForCardConfirm(card) {
+    const started = Date.now();
+    while (Date.now() - started < 4500) {
+      if (detectBlockers().length) {
+        return { ok: false, blocked: true, reason: `页面需要人工处理: ${detectBlockers().join(", ")}` };
+      }
+      if (findConfirmElementIn(card)) return { ok: true };
+      await sleep(250);
+    }
+    return { ok: false, reason: "点击候选人卡片收藏后未看到确认态" };
+  }
+
+  function scrollRecommendList() {
+    const targets = [document.scrollingElement || document.documentElement];
+    document.querySelectorAll("[class*='list'], [class*='content'], [class*='main'], [class*='scroll']").forEach((el) => {
+      const style = getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 240 || rect.height < 220) return;
+      if (!/(auto|scroll)/.test(`${style.overflowY} ${style.overflow}`)) return;
+      if (el.scrollHeight > el.clientHeight + 60) targets.push(el);
+    });
+    Array.from(new Set(targets)).forEach((target) => {
+      target.scrollTo({ top: Math.min(target.scrollTop + Math.max(420, target.clientHeight * 0.8), target.scrollHeight), behavior: "instant" });
+    });
+  }
+
+  function isRecommendPage() {
+    return location.pathname.includes("/web/frame/recommend")
+      || location.pathname.includes("/web/chat/recommend")
+      || /推荐牛人/.test(document.body ? document.body.innerText || "" : "");
+  }
+
+  function canUseDomFallback() {
+    if (detectBlockers().length) return false;
+    const text = document.body ? document.body.innerText || "" : "";
+    if (location.pathname.includes("/web/chat/index") && /暂无牛人|查看全部收藏牛人|全部职位/.test(text)) {
+      return false;
+    }
+    return !!findCandidateScope();
+  }
+
+  async function waitForConfirm() {
+    const started = Date.now();
+    while (Date.now() - started < 3500) {
+      const confirmed = findConfirmElement();
+      if (confirmed) return { ok: true };
+      await sleep(250);
+    }
+    return { ok: false, reason: "点击后未看到已收藏确认态" };
+  }
+
+  function findFavoriteButton() {
+    const scope = findCandidateScope();
+    if (!scope) return null;
+    const selectors = [
+      "button",
+      "a",
+      "span",
+      "[role='button']",
+      "[title]",
+      "[aria-label]",
+      "[class*='favorite']",
+      "[class*='collect']",
+      "[class*='bookmark']",
+      "[class*='star']"
+    ];
+    const seen = new Set();
+    const candidates = [];
+    selectors.forEach((selector) => {
+      scope.querySelectorAll(selector).forEach((el) => {
+        if (seen.has(el)) return;
+        seen.add(el);
+        if (!isVisible(el)) return;
+        if (isNavigationOrFilterElement(el)) return;
+        const label = elementLabel(el);
+        const className = String(el.className || "");
+        const title = String(el.getAttribute("title") || "");
+        const aria = String(el.getAttribute("aria-label") || "");
+        const positive = label === "收藏"
+          || title === "收藏"
+          || aria === "收藏"
+          || /favorite|collect|bookmark|star/i.test(className);
+        const negative = /已收藏|取消收藏|查看|全部收藏|收藏牛人|暂无|筛选|批量|职位/.test(label)
+          || label.length > 12;
+        if (!positive || negative) return;
+        const rect = el.getBoundingClientRect();
+        candidates.push({ el, score: scoreElement(el, rect, label, className) });
+      });
+    });
+    candidates.sort((a, b) => b.score - a.score);
+    return candidates[0] ? candidates[0].el : null;
+  }
+
+  function findConfirmElement() {
+    const scope = findCandidateScope() || document.body;
+    if (!scope) return null;
+    const nodes = scope.querySelectorAll("button,a,span,div,[title],[aria-label]");
+    for (const el of nodes) {
+      if (!isVisible(el)) continue;
+      if (isNavigationOrFilterElement(el)) continue;
+      const label = elementLabel(el);
+      if (/^(已收藏|取消收藏)$/.test(label) || /已收藏|取消收藏/.test(String(el.getAttribute("title") || ""))) {
+        return el;
+      }
+    }
+    return null;
+  }
+
+  function findCandidateScope() {
+    const text = document.body ? document.body.innerText || "" : "";
+    const emptyChatFavorite = location.pathname.includes("/web/chat/index") && /暂无牛人|查看全部收藏牛人/.test(text);
+    if (emptyChatFavorite) return null;
+
+    const selectors = [
+      "[class*='geek-detail']",
+      "[class*='resume-detail']",
+      "[class*='geek-card']",
+      "[class*='resume']",
+      "[class*='candidate']",
+      "[class*='detail']",
+      ".boss-popup",
+      ".dialog-container",
+      "main"
+    ];
+    for (const selector of selectors) {
+      const nodes = document.querySelectorAll(selector);
+      for (const node of nodes) {
+        if (!isVisibleLoose(node)) continue;
+        const t = node.innerText || node.textContent || "";
+        if (t.length < 20) continue;
+        if (/收藏|工作经历|教育经历|个人优势|求职期望|沟通|简历|牛人/.test(t)) {
+          return node;
+        }
+      }
+    }
+
+    if (/工作经历|教育经历|个人优势|求职期望|简历/.test(text)) return document.body;
+    return null;
+  }
+
+  function detectBlockers() {
+    const text = document.body ? document.body.innerText || "" : "";
+    const blockers = [];
+    const securityHints = ["安全验证", "身份验证", "验证码", "拖动滑块", "滑块验证", "人机验证", "访问异常", "操作频繁"];
+    const loginHints = ["登录/注册", "扫码登录", "登录后继续", "当前登录状态已失效", "求职登录", "注册登录"];
+    const recruiterHints = ["职位管理", "推荐牛人", "牛人管理", "沟通", "意向沟通"];
+    const securitySelectors = [
+      ".captcha-box",
+      ".verify-box",
+      ".geetest_box",
+      "#captcha",
+      ".yoda-modal",
+      ".nc_wrapper",
+      "[class*='captcha']",
+      "[class*='verify']",
+      ".boss-popup-captcha"
+    ];
+    for (const selector of securitySelectors) {
+      const el = document.querySelector(selector);
+      if (el && isVisibleLoose(el)) {
+        blockers.push("安全验证/验证码");
+        break;
+      }
+    }
+    if (securityHints.some((hint) => text.includes(hint)) && !blockers.includes("安全验证/验证码")) {
+      blockers.push("安全验证/验证码");
+    }
+    if (loginHints.some((hint) => text.includes(hint)) && !recruiterHints.some((hint) => text.includes(hint))) {
+      blockers.push("登录失效或待登录");
+    }
+    return blockers;
+  }
+
+  function pageKind() {
+    if (location.pathname.includes("/web/chat/index")) return "沟通页";
+    if (location.pathname.includes("/web/chat/geek")) return "候选人详情页";
+    if (location.pathname.includes("/web/chat/recommend")) return "推荐牛人页";
+    return location.pathname || "未知页面";
+  }
+
+  function scoreElement(el, rect, label, className) {
+    let score = 0;
+    const tag = el.tagName.toLowerCase();
+    if (tag === "button") score += 35;
+    if (el.getAttribute("role") === "button") score += 25;
+    if (tag === "a" || tag === "span") score += 10;
+    if (label === "收藏") score += 40;
+    if (/favorite|collect|bookmark|star/i.test(className)) score += 25;
+    if (rect.width <= 220 && rect.height <= 80) score += 15;
+    if (rect.top >= 0 && rect.top <= window.innerHeight) score += 10;
+    return score;
+  }
+
+  function isNavigationOrFilterElement(el) {
+    const rect = el.getBoundingClientRect();
+    const label = elementLabel(el);
+    const selector = [
+      "nav",
+      "header",
+      "aside",
+      "[class*='menu']",
+      "[class*='nav']",
+      "[class*='sidebar']",
+      "[class*='tab']",
+      "[class*='filter']",
+      "[class*='search']",
+      "[class*='dropdown']"
+    ].join(",");
+    if (el.closest(selector)) return true;
+    if (rect.top < 240 && /收藏|全部|新招呼|沟通中|已约面|已获取简历|已交换电话|已交换微信/.test(label)) return true;
+    if (/全部|新招呼|沟通中|已约面|已获取简历|已交换电话|已交换微信|未读|批量|筛选|全部职位/.test(label)) return true;
+    return false;
+  }
+
+  function describeElement(el) {
+    const rect = el.getBoundingClientRect();
+    const label = elementLabel(el);
+    return `元素 <${el.tagName.toLowerCase()}> text="${label.slice(0, 40)}" class="${String(el.className || "").slice(0, 80)}" rect=${Math.round(rect.left)},${Math.round(rect.top)},${Math.round(rect.width)}x${Math.round(rect.height)}`;
+  }
+
+  function elementLabel(el) {
+    return [
+      el.innerText || el.textContent || "",
+      el.getAttribute("title") || "",
+      el.getAttribute("aria-label") || ""
+    ].join(" ").replace(/\s+/g, " ").trim();
+  }
+
+  function isVisible(el) {
+    const style = getComputedStyle(el);
+    const rect = el.getBoundingClientRect();
+    return style.display !== "none"
+      && style.visibility !== "hidden"
+      && rect.width > 0
+      && rect.height > 0
+      && rect.width * rect.height < 60000;
+  }
+
+  function isVisibleLoose(el) {
+    const style = getComputedStyle(el);
+    const rect = el.getBoundingClientRect();
+    return style.display !== "none"
+      && style.visibility !== "hidden"
+      && rect.width > 0
+      && rect.height > 0;
+  }
+
+  function clickElement(el) {
+    el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    const rect = el.getBoundingClientRect();
+    const cx = rect.left + Math.max(1, rect.width / 2);
+    const cy = rect.top + Math.max(1, rect.height / 2);
+    const opts = { bubbles: true, cancelable: true, view: window, button: 0, clientX: cx, clientY: cy };
+    ["mouseover", "mousemove", "mousedown", "mouseup", "click"].forEach((type) => {
+      el.dispatchEvent(new MouseEvent(type, opts));
+    });
+  }
+
+  function hoverElement(el) {
+    el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    const rect = el.getBoundingClientRect();
+    const cx = rect.left + Math.max(1, rect.width / 2);
+    const cy = rect.top + Math.max(1, rect.height / 2);
+    const opts = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy };
+    ["mouseover", "mouseenter", "mousemove"].forEach((type) => {
+      el.dispatchEvent(new MouseEvent(type, opts));
+    });
+  }
+
+  function readCookie(name) {
+    const prefix = `${name}=`;
+    return document.cookie.split(";").map((s) => s.trim()).find((s) => s.startsWith(prefix))?.slice(prefix.length) || "";
+  }
+
+  function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+}
+
+async function liveFavoriteInRecommendPool(options) {
+  try {
+  const logs = [];
+  const limit = Math.max(1, Math.min(10, Number((options || {}).limit || 10) || 10));
+  const filterConfig = ((options || {}).filterConfig) || {};
+  const maxPages = Math.max(1, Math.min(10, Number(filterConfig.maxPages || 6) || 6));
+  const baseResult = () => ({
+    liveMode: true,
+    url: location.href,
+    isRecommendFrame: location.pathname.includes("/web/frame/recommend"),
+    scanned: 0,
+    eligible: 0
+  });
+  function emitLiveProgress(payload) {
+    try {
+      if (typeof chrome === "undefined" || !chrome.runtime || !chrome.runtime.sendMessage) return;
+      chrome.runtime.sendMessage({
+        type: "LIVE_PROGRESS",
+        data: {
+          total: limit,
+          ...payload
+        }
+      }, () => {
+        try {
+          void chrome.runtime.lastError;
+        } catch (_) {}
+      });
+    } catch (_) {}
+  }
+  const blockers = detectBlockers();
+  if (!location.href.includes("zhipin.com")) {
+    return { ...baseResult(), ok: false, reason: `不是 BOSS 页面: ${location.href}`, logs };
+  }
+  if (blockers.length) {
+    return { ...baseResult(), ok: false, blocked: true, reason: `页面需要人工处理: ${blockers.join(", ")}`, logs };
+  }
+  if (!isRecommendPage()) {
+    return {
+      ...baseResult(),
+      ok: false,
+      reason: `当前不是推荐牛人页: ${location.pathname}`,
+      logs
+    };
+  }
+
+  const jobId = currentRecommendJobId();
+
+  logs.push(`实时模式 jobId=${jobId || "未发现"} mode=DOM`);
+  const runResult = await scanAndFavoriteVisibleCandidates(filterConfig, logs);
+
+  return {
+    ok: runResult.success > 0,
+    blocked: !!runResult.blocked,
+    reason: runResult.reason || "",
+    success: runResult.success,
+    failed: runResult.failed,
+    pending: runResult.pending,
+    done: runResult.done,
+    liveMode: true,
+    scanned: runResult.scanned,
+    eligible: runResult.eligible,
+    url: location.href,
+    isRecommendFrame: location.pathname.includes("/web/frame/recommend"),
+    logs
+  };
+
+  async function scanAndFavoriteVisibleCandidates(cfg, logsOut) {
+    let success = 0;
+    let failed = 0;
+    let pending = 0;
+    let done = 0;
+    let scanned = 0;
+    let eligible = 0;
+    let stagnant = 0;
+    const processed = new Set();
+    const maxScrolls = Math.max(0, Math.min(12, Number(cfg.maxDomScrolls || 5) || 5));
+    const maxAttempts = Math.max(limit, Math.min(24, limit + 8));
+    const pushProgress = (message, currentName = "") => {
+      emitLiveProgress({ done, success, failed, pending, currentName, message });
+    };
+
+    const clearedAtStart = await tryCloseDetailPanel();
+    if (!clearedAtStart) {
+      pushProgress("实时暂停：请先关闭残留详情弹窗");
+      return {
+        blocked: true,
+        reason: "残留详情弹窗/iframe 无法自动关闭，请手动关闭后重试",
+        logs,
+        success,
+        failed,
+        pending,
+        done,
+        scanned,
+        eligible
+      };
+    }
+    scrollRecommendListToTop();
+    await sleep(450);
+    pushProgress(`实时处理中 ${done}/${limit}`);
+
+    for (let round = 0; success < limit && done < maxAttempts && round <= maxScrolls; round += 1) {
+      const candidates = collectDomRecommendCandidates(cfg, logsOut);
+      scanned += candidates.length;
+      const eligibleNow = candidates.filter((item) => item.result && item.result.eligible);
+      eligible += eligibleNow.length;
+      logsOut.push(`DOM实时轮次 ${round + 1}/${maxScrolls + 1}: 扫描 ${candidates.length} 张，可见符合 ${eligibleNow.length} 人，已处理 ${done} 人，成功 ${success}/${limit}`);
+      pushProgress(`实时轮次 ${round + 1}/${maxScrolls + 1}：已处理 ${done} 人，成功 ${success}/${limit}`);
+
+      let processedThisRound = 0;
+      for (const candidate of eligibleNow) {
+        if (success >= limit || done >= maxAttempts) break;
+        const key = candidateDedupeKey(candidate);
+        if (processed.has(key)) continue;
+        processed.add(key);
+
+        if (detectBlockers().length) {
+          pushProgress(`实时暂停：页面需要人工处理`, candidate.name);
+          return { blocked: true, reason: `页面需要人工处理: ${detectBlockers().join(", ")}`, logs, success, failed, pending, done, scanned, eligible };
+        }
+
+        pushProgress(`正在处理 ${candidate.name}（第 ${done + 1} 次尝试，成功 ${success}/${limit}）`, candidate.name);
+        logsOut.push(`${candidate.name}: 符合 - ${candidate.result.summary}`);
+        const fav = await favoriteDomCandidate(candidate);
+        done += 1;
+        processedThisRound += 1;
+        if (fav.blocked) {
+          logsOut.push(`${candidate.name}: 暂停 - ${fav.reason}`);
+          pushProgress(`实时暂停：${candidate.name}`, candidate.name);
+          return { blocked: true, reason: fav.reason, logs, success, failed, pending, done, scanned, eligible };
+        }
+        if (fav.ok) {
+          success += 1;
+          logsOut.push(`${candidate.name}: 收藏成功 - ${fav.detail || fav.method || ""}`);
+        } else if (fav.pendingVerify) {
+          pending += 1;
+          logsOut.push(`${candidate.name}: 待核验 - ${fav.reason || ""}`);
+        } else {
+          failed += 1;
+          logsOut.push(`${candidate.name}: 收藏失败 - ${fav.reason || "未知"}`);
+          if (fav.detail) logsOut.push(`${candidate.name}: ${fav.detail}`);
+        }
+        pushProgress(`已处理 ${done} 人：成功 ${success}/${limit}，失败 ${failed}，待核验 ${pending}`, candidate.name);
+        if (success >= limit || done >= maxAttempts) break;
+        await sleep(2600 + Math.floor(Math.random() * 1800));
+      }
+
+      if (success >= limit || done >= maxAttempts) break;
+      if (processedThisRound === 0) {
+        stagnant += 1;
+      } else {
+        stagnant = 0;
+      }
+      if (round >= maxScrolls || stagnant >= 2) break;
+      pushProgress(`继续扫描推荐列表：已处理 ${done} 人，成功 ${success}/${limit}`);
+      scrollRecommendList();
+      await sleep(850 + Math.floor(Math.random() * 450));
+    }
+
+    if (success < limit && done >= maxAttempts) {
+      logsOut.push(`实时模式达到最大尝试上限：已处理 ${done} 人，成功 ${success}/${limit}`);
+    }
+    pushProgress(`实时处理完成：已处理 ${done} 人，成功 ${success}/${limit}`);
+    return { success, failed, pending, done, scanned, eligible };
+  }
+
+  function collectDomRecommendCandidates(cfg, logsOut) {
+    const out = [];
+    const seenCards = new Set();
+    const seenNames = new Set();
+    const buttons = findPageFavoriteButtons();
+    logsOut.push(`DOM收藏按钮候选: ${buttons.length} 个`);
+
+    for (const button of buttons) {
+      const card = findCandidateCardForButton(button);
+      if (!card || seenCards.has(card)) continue;
+      if (isInsideOpenedDetailOverlay(card)) continue;
+      if (!isInCurrentViewport(card)) continue;
+      seenCards.add(card);
+      const text = normalizeText(card.innerText || card.textContent || "");
+      if (!text || text.length < 12) continue;
+      const name = extractCandidateNameFromCard(card, text) || `候选人${out.length + 1}`;
+      const key = `${name}|${text.slice(0, 80)}`;
+      if (seenNames.has(key)) continue;
+      seenNames.add(key);
+      const result = evaluateCandidate({ text }, cfg);
+      out.push({
+        name,
+        text,
+        card,
+        button,
+        result,
+        detail: describeCard(card, text)
+      });
+    }
+
+    if (!out.length) {
+      const cards = findCandidateCardsByText();
+      logsOut.push(`DOM文本候选卡片: ${cards.length} 张`);
+      for (const card of cards) {
+        if (seenCards.has(card)) continue;
+        if (isInsideOpenedDetailOverlay(card)) continue;
+        if (!isInCurrentViewport(card)) continue;
+        seenCards.add(card);
+        const text = normalizeText(card.innerText || card.textContent || "");
+        const name = extractCandidateNameFromCard(card, text) || `候选人${out.length + 1}`;
+        const button = findFavoriteButtonInCard(card);
+        const result = evaluateCandidate({ text }, cfg);
+        out.push({ name, text, card, button, result, detail: describeCard(card, text) });
+      }
+    }
+
+    return dedupeDomCandidates(out);
+  }
+
+  function findPageFavoriteButtons() {
+    const selectors = [
+      "button",
+      "a",
+      "span",
+      "[role='button']",
+      "[title]",
+      "[aria-label]",
+      "[class*='favorite']",
+      "[class*='collect']",
+      "[class*='bookmark']",
+      "[class*='star']"
+    ];
+    const seen = new Set();
+    const out = [];
+    selectors.forEach((selector) => {
+      document.querySelectorAll(selector).forEach((el) => {
+        if (seen.has(el)) return;
+        seen.add(el);
+        if (!isVisible(el)) return;
+        if (isNavigationOrFilterElement(el)) return;
+        const label = elementLabel(el);
+        const className = String(el.className || "");
+        const title = String(el.getAttribute("title") || "");
+        const aria = String(el.getAttribute("aria-label") || "");
+        const positive = label === "收藏"
+          || title === "收藏"
+          || aria === "收藏"
+          || /favorite|collect|bookmark|star|follow|interest/i.test(className)
+          || (/icon|svg|btn|button/i.test(className) && /收藏|感兴趣|关注|star|collect|favorite/i.test(`${label} ${title} ${aria} ${className}`));
+        const negative = /已收藏|取消收藏|查看全部|暂无|筛选|批量|职位|全部收藏|收藏牛人/.test(label)
+          || label.length > 18;
+        if (!positive || negative) return;
+        out.push(el);
+      });
+    });
+    return out;
+  }
+
+  function findCandidateCardForButton(button) {
+    let best = null;
+    let bestScore = 0;
+    let node = button;
+    for (let depth = 0; node && node !== document.body && depth < 10; depth += 1, node = node.parentElement) {
+      if (!isVisibleLoose(node)) continue;
+      if (isNavigationOrFilterElement(node)) continue;
+      const rect = node.getBoundingClientRect();
+      const text = normalizeText(node.innerText || node.textContent || "");
+      if (!isInCurrentViewport(node)) continue;
+      if (rect.width < 220 || rect.height < 60) continue;
+      if (rect.height > Math.max(560, window.innerHeight * 0.78)) continue;
+      if (text.length < 20 || text.length > 1800) continue;
+      let score = 0;
+      if (/岁|本科|硕士|博士|经验|求职|期望|在线|活跃|刚刚|沟通|简历/.test(text)) score += 50;
+      if (/收藏/.test(text) || node.querySelector("[title='收藏'],[aria-label='收藏']")) score += 20;
+      if (extractCandidateNameFromCard(node, text)) score += 25;
+      if (rect.width >= 260 && rect.height >= 80) score += 15;
+      score -= depth * 3;
+      score -= Math.max(0, Math.floor((rect.height - 260) / 40));
+      if (score > bestScore) {
+        best = node;
+        bestScore = score;
+      }
+    }
+    return bestScore >= 55 ? best : null;
+  }
+
+  function findCandidateCardsByText() {
+    const roots = [
+      ...document.querySelectorAll("li, [class*='geek-card'], [class*='card-item'], [class*='card'], [class*='geek-item'], [class*='recommend-item']")
+    ].filter(isVisibleLoose);
+    const out = [];
+    for (const el of roots) {
+      if (isNavigationOrFilterElement(el)) continue;
+      if (isInsideOpenedDetailOverlay(el)) continue;
+      const rect = el.getBoundingClientRect();
+      const text = normalizeText(el.innerText || el.textContent || "");
+      if (!isInCurrentViewport(el)) continue;
+      if (rect.width < 220 || rect.height < 60) continue;
+      if (rect.height > Math.max(560, window.innerHeight * 0.78)) continue;
+      if (text.length < 20 || text.length > 1800) continue;
+      if (!/岁|本科|硕士|博士|经验|求职|期望|在线|活跃|刚刚/.test(text)) continue;
+      out.push(el);
+    }
+    return out;
+  }
+
+  async function favoriteDomCandidate(candidate) {
+    const cleared = await tryCloseDetailPanel();
+    if (!cleared) {
+      return {
+        ok: false,
+        blocked: true,
+        reason: "残留详情弹窗/iframe 无法自动关闭，请手动关闭后重试"
+      };
+    }
+    const card = candidate.card;
+    if (!card || !document.contains(card)) {
+      return { ok: false, reason: "候选卡片已从页面移除", detail: candidate.detail || "" };
+    }
+    const already = findConfirmElementIn(card);
+    if (already) {
+      return {
+        ok: true,
+        already: true,
+        method: "DOM已收藏",
+        detail: `${candidate.detail || ""}; ${describeElement(already)}`
+      };
+    }
+    hoverElement(card);
+    await sleep(250);
+    const button = candidate.button && document.contains(candidate.button)
+      ? candidate.button
+      : await findFavoriteButtonInCardLive(card);
+    if (!button) {
+      const detailResult = await favoriteFromCandidateDetail(card, candidate);
+      if (detailResult.blocked || detailResult.ok || detailResult.pendingVerify) {
+        return {
+          ...detailResult,
+          detail: `${candidate.detail || ""}; ${detailResult.detail || ""}`
+        };
+      }
+      return {
+        ok: false,
+        reason: detailResult.reason || "DOM候选卡片和详情内均未找到可信收藏按钮",
+        detail: `${candidate.detail || ""}; ${describeRightIconCandidates(card)}; ${detailResult.detail || ""}; ${describeClickableSamples(card)}`
+      };
+    }
+    const clickedInfo = describeElement(button);
+    clickElement(button);
+    const confirm = await waitForCardConfirm(card);
+    if (confirm.blocked) return confirm;
+    if (confirm.ok) {
+      return {
+        ok: true,
+        method: "DOM当前卡片",
+        detail: `${candidate.detail || ""}; ${clickedInfo}`
+      };
+    }
+    return {
+      ok: false,
+      reason: confirm.reason || "点击当前卡片收藏后未看到确认态",
+      detail: `${candidate.detail || ""}; ${clickedInfo}`
+    };
+  }
+
+  async function favoriteFromCandidateDetail(card, candidate) {
+    await tryCloseDetailPanel();
+    const opener = findDetailOpenTarget(card);
+    if (!opener) {
+      return {
+        ok: false,
+        reason: "推荐卡片无收藏入口，且未找到可安全打开详情的位置",
+        detail: "详情打开目标: 无"
+      };
+    }
+
+    const beforeUrl = location.href;
+    const openerInfo = describeElement(opener);
+    const openClick = await clickCandidateCardBody(card, opener, candidate);
+    if (!openClick.ok) {
+      return {
+        ok: false,
+        reason: "未能安全点击候选人卡片打开详情",
+        detail: `详情打开目标: ${openerInfo}; ${openClick.reason || ""}`
+      };
+    }
+
+    const deadline = Date.now() + 5200;
+    let lastDetail = "";
+    while (Date.now() < deadline) {
+      const blockers = detectBlockers();
+      if (blockers.length) {
+        return { ok: false, blocked: true, reason: `页面需要人工处理: ${blockers.join(", ")}` };
+      }
+
+      const inlineAlready = findConfirmElementIn(card);
+      if (inlineAlready) {
+        return {
+          ok: true,
+          already: true,
+          method: "详情/卡片已收藏",
+          detail: `详情打开目标: ${openerInfo}; ${describeElement(inlineAlready)}`
+        };
+      }
+
+      const inlineButton = await findFavoriteButtonInCardLive(card);
+      if (inlineButton) {
+        const clickedInfo = describeElement(inlineButton);
+        clickElement(inlineButton);
+        const confirm = await waitForCardConfirm(card);
+        await tryCloseDetailPanel();
+        if (confirm.blocked) return confirm;
+        if (confirm.ok) {
+          return {
+            ok: true,
+            method: "详情展开后卡片DOM",
+            detail: `详情打开目标: ${openerInfo}; ${clickedInfo}`
+          };
+        }
+        return {
+          ok: false,
+          reason: confirm.reason || "详情展开后点击收藏未看到确认态",
+          detail: `详情打开目标: ${openerInfo}; ${clickedInfo}`
+        };
+      }
+
+      const scope = findOpenedDetailScope(card, beforeUrl);
+      if (scope) {
+        const verify = verifyDetailScopeForCandidate(scope, candidate);
+        if (!verify.ok) {
+          lastDetail = `详情范围未确认属于当前候选人: ${verify.reason}; ${describeElement(scope)}`;
+          const closedWrongDetail = await tryCloseDetailPanel(scope);
+          return {
+            ok: false,
+            reason: "打开了非当前候选人的详情，已关闭并跳过",
+            detail: `详情打开目标: ${openerInfo}; ${lastDetail}; 错误详情关闭=${closedWrongDetail ? "是" : "否"}`
+          };
+        }
+        const already = findConfirmElementIn(scope);
+        if (already) {
+          await tryCloseDetailPanel(scope);
+          return {
+            ok: true,
+            already: true,
+            method: "详情已收藏",
+            detail: `详情打开目标: ${openerInfo}; 详情范围: ${describeElement(scope)}; ${describeElement(already)}`
+          };
+        }
+
+        const button = findFavoriteButtonInDetailScope(scope) || findFavoriteButtonInCard(scope);
+        if (button) {
+          const clickedInfo = describeElement(button);
+          clickElement(button);
+          const confirm = await waitForDetailConfirm(scope);
+          await tryCloseDetailPanel(scope);
+          if (confirm.blocked) return confirm;
+          if (confirm.ok) {
+            return {
+              ok: true,
+              method: "详情DOM",
+              detail: `详情打开目标: ${openerInfo}; 详情范围: ${describeElement(scope)}; ${clickedInfo}`
+            };
+          }
+          return {
+            ok: false,
+            reason: confirm.reason || "点击详情收藏后未看到确认态",
+            detail: `详情打开目标: ${openerInfo}; 详情范围: ${describeElement(scope)}; ${clickedInfo}`
+          };
+        }
+        lastDetail = `详情范围: ${describeElement(scope)}; 详情内未发现可信收藏按钮`;
+      }
+
+      await sleep(350);
+    }
+
+    await tryCloseDetailPanel();
+    return {
+      ok: false,
+      reason: "推荐卡片无收藏入口，详情页/侧栏也未发现可信收藏按钮",
+      detail: `详情打开目标: ${openerInfo}; ${lastDetail || describeOpenedDetailCandidates(card, beforeUrl)}`
+    };
+  }
+
+  function findDetailOpenTarget(card) {
+    const selectors = [
+      ".name",
+      "[class*='name']",
+      "[class*='geek-name']",
+      "[class*='user-name']",
+      "[class*='base-info']",
+      "[class*='geek-info']",
+      "[class*='candidate-info']"
+    ];
+    for (const selector of selectors) {
+      const nodes = Array.from(card.querySelectorAll(selector));
+      for (const node of nodes) {
+        if (!isVisibleLoose(node)) continue;
+        if (isCardActionElement(node)) continue;
+        const rect = node.getBoundingClientRect();
+        if (rect.width < 10 || rect.height < 10) continue;
+        return node;
+      }
+    }
+    const rect = card.getBoundingClientRect();
+    const candidates = Array.from(card.querySelectorAll("span,div,p"))
+      .filter((el) => isVisibleLoose(el) && !isCardActionElement(el))
+      .filter((el) => {
+        const r = el.getBoundingClientRect();
+        const label = elementLabel(el);
+        return r.left < rect.left + rect.width * 0.55
+          && r.top < rect.top + rect.height * 0.55
+          && r.width >= 24
+          && r.height >= 14
+          && label.length > 1
+          && label.length < 40
+          && !/打招呼|沟通|收藏|分析器|进度/.test(label);
+      });
+    return candidates[0] || null;
+  }
+
+  async function clickCandidateCardBody(card, preferred, candidate) {
+    card.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    await sleep(320);
+    const target = preferred && document.contains(preferred) ? preferred : card;
+    const cardRect = card.getBoundingClientRect();
+    const targetRect = target.getBoundingClientRect();
+    if (cardRect.width <= 0 || cardRect.height <= 0 || targetRect.width <= 0 || targetRect.height <= 0) {
+      return { ok: false, reason: "卡片或打开目标不可见" };
+    }
+    const expectedName = normalizeText(candidate && candidate.name ? candidate.name : "");
+    const currentCardText = normalizeText(card.innerText || card.textContent || "");
+    if (expectedName && !currentCardText.includes(expectedName)) {
+      return {
+        ok: false,
+        reason: `滚动后卡片已被虚拟列表复用，当前卡片不含姓名 ${expectedName}`
+      };
+    }
+    const cx = Math.min(
+      Math.max(targetRect.left + targetRect.width / 2, cardRect.left + 120),
+      cardRect.left + Math.max(180, cardRect.width * 0.35)
+    );
+    const cy = Math.min(
+      Math.max(targetRect.top + targetRect.height / 2, cardRect.top + 28),
+      cardRect.top + Math.max(42, cardRect.height * 0.45)
+    );
+    const topElement = document.elementFromPoint(cx, cy);
+    if (topElement && !card.contains(topElement) && topElement !== card) {
+      return { ok: false, reason: `点击点被其他元素遮挡: ${describeElement(topElement)}` };
+    }
+    const opts = { bubbles: true, cancelable: true, view: window, button: 0, clientX: cx, clientY: cy };
+    ["mouseover", "mousemove", "mousedown", "mouseup", "click"].forEach((type) => {
+      target.dispatchEvent(new MouseEvent(type, opts));
+      if (target !== card) card.dispatchEvent(new MouseEvent(type, opts));
+    });
+    return { ok: true, reason: `点击坐标 ${Math.round(cx)},${Math.round(cy)}` };
+  }
+
+  function isCardActionElement(el) {
+    return !!(el && el.closest && el.closest([
+      "[class*='operate']",
+      "[class*='action']",
+      "[class*='button-chat']",
+      "[class*='btn-greet']",
+      "[class*='chat-history']",
+      "[class*='niurenfenxi']",
+      "button"
+    ].join(",")));
+  }
+
+  function isInsideOpenedDetailOverlay(el) {
+    if (!el || !el.closest) return false;
+    const overlay = el.closest([
+      ".boss-popup",
+      ".dialog-container",
+      "[class*='drawer']",
+      "[class*='popup']",
+      "[class*='modal']",
+      "[class*='dialog']",
+      "[class*='geek-detail']",
+      "[class*='resume-detail']",
+      "[class*='detail-panel']"
+    ].join(","));
+    if (!overlay) return false;
+    if (!isVisibleLoose(overlay)) return false;
+    const text = normalizeText(overlay.innerText || overlay.textContent || "");
+    return /其他相似经历的牛人|工作经历|教育经历|个人优势|求职期望|简历|转发|举报|不合适|收藏/.test(text);
+  }
+
+  function findOpenedDetailScope(card, beforeUrl) {
+    if (location.href !== beforeUrl && document.body && isVisibleLoose(document.body)) {
+      return document.body;
+    }
+    const selectors = [
+      ".boss-popup",
+      ".dialog-container",
+      "[class*='drawer']",
+      "[class*='popup']",
+      "[class*='modal']",
+      "[class*='dialog']",
+      "[class*='geek-detail']",
+      "[class*='resume-detail']",
+      "[class*='detail-panel']",
+      "[class*='resume']"
+    ];
+    let best = null;
+    let bestScore = 0;
+    for (const selector of selectors) {
+      for (const el of document.querySelectorAll(selector)) {
+        if (!isVisibleLoose(el)) continue;
+        if (el === card || card.contains(el) || el.contains(card)) continue;
+        const rect = el.getBoundingClientRect();
+        const text = normalizeText(el.innerText || el.textContent || "");
+        if (rect.width < 260 || rect.height < 120) continue;
+        if (text.length < 40) continue;
+        if (!/收藏|工作经历|教育经历|个人优势|求职期望|简历|期望|经历|优势|牛人/.test(text)) continue;
+        let score = 0;
+        if (/收藏|已收藏|取消收藏/.test(text)) score += 45;
+        if (/工作经历|教育经历|个人优势|求职期望|简历/.test(text)) score += 30;
+        if (rect.width > 360 && rect.height > 220) score += 20;
+        if (score > bestScore) {
+          best = el;
+          bestScore = score;
+        }
+      }
+    }
+    return best;
+  }
+
+  function verifyDetailScopeForCandidate(scope, candidate) {
+    const scopeText = normalizeText(scope ? scope.innerText || scope.textContent || "" : "");
+    const name = normalizeText(candidate && candidate.name ? candidate.name : "");
+    if (/其他(?:相似经历|名校毕业|高匹配|推荐)?的牛人/.test(scopeText.slice(0, 120))) {
+      return { ok: false, reason: `详情为推荐/相似牛人弹窗; text="${scopeText.slice(0, 80)}"` };
+    }
+    if (name && scopeText.includes(name)) {
+      return { ok: true, reason: `详情含姓名 ${name}` };
+    }
+
+    const cardText = normalizeText(candidate && candidate.text ? candidate.text : "");
+    const markers = [];
+    const age = cardText.match(/\d{1,2}\s*岁/);
+    if (age) markers.push(age[0].replace(/\s+/g, ""));
+    const degree = cardText.match(/本科|硕士|博士|研究生|大专/);
+    if (degree) markers.push(degree[0]);
+    const active = cardText.match(/刚刚活跃|今日活跃|3日内活跃|本周活跃|月内活跃|最近关注/);
+    if (active) markers.push(active[0]);
+
+    const strongMarkers = markers.filter((marker) => marker && scopeText.includes(marker));
+    if (!name && strongMarkers.length >= 2) {
+      return { ok: true, reason: `详情命中身份片段 ${strongMarkers.join("/")}` };
+    }
+
+    const contentMarkers = extractDetailIdentityMarkers(cardText);
+    const matchedContent = contentMarkers.filter((marker) => scopeText.includes(marker));
+    const hasDetailActionHeader = /收藏.*转发.*举报.*不合适|收藏.*经历概览/.test(scopeText.slice(0, 160));
+    const longMatches = matchedContent.filter((marker) => marker.length >= 5);
+    if (hasDetailActionHeader && (matchedContent.length >= 3 || longMatches.length >= 2)) {
+      return {
+        ok: true,
+        reason: `详情命中经历片段 ${matchedContent.slice(0, 5).join("/")}`
+      };
+    }
+
+    const sample = scopeText.slice(0, 80);
+    return {
+      ok: false,
+      reason: `详情未出现当前姓名${name ? ` ${name}` : ""}; 身份片段 ${strongMarkers.length}/${markers.length}; 经历片段 ${matchedContent.length}/${contentMarkers.length}; text="${sample}"`
+    };
+  }
+
+  function extractDetailIdentityMarkers(text) {
+    const normalized = normalizeText(text);
+    const markers = [];
+    const stop = /^(面议|期望|优势|工作经历|教育经历|经历概览|刚刚活跃|今日活跃|最近关注|在职|离职|本科|硕士|博士|大专|英语|教师|老师|助教|销售|客服|采购|运营)$/;
+    const add = (value) => {
+      value = normalizeText(value).replace(/[，。；;、,]/g, "").trim();
+      if (!value || value.length < 3 || value.length > 28) return;
+      if (stop.test(value)) return;
+      if (/^\d{1,2}岁$/.test(value)) return;
+      if (!markers.includes(value)) markers.push(value);
+    };
+
+    (normalized.match(/(?:19|20)\d{2}(?:\.\d{2})?/g) || []).forEach(add);
+    const tokenRe = /[\u4e00-\u9fa5A-Za-z0-9.·（）()/-]{3,28}/g;
+    const tokens = normalized.match(tokenRe) || [];
+    for (const token of tokens) {
+      if (/(公司|大学|学院|学校|机构|中心|平台|教育|科技|电子|咨询|服务|管理|贸易|翻译|设计|研究院|集团|银行|酒店|工作室|有限公司)/.test(token)) {
+        add(token);
+        continue;
+      }
+      if (/(英语翻译|英语教师|助教|销售专员|客服专员|采购|店长|运营|人力资源|专员|主管|经理|规划设计|政策研究|市场|公关|广告)/.test(token)) {
+        add(token);
+      }
+    }
+    return markers.slice(0, 24);
+  }
+
+  function findFavoriteButtonInDetailScope(scope) {
+    if (!scope) return null;
+    const scopeRect = scope.getBoundingClientRect();
+    const selectors = [
+      "button",
+      "a",
+      "span",
+      "div",
+      "i",
+      "svg",
+      "[role='button']",
+      "[title]",
+      "[aria-label]",
+      "[class*='favorite']",
+      "[class*='collect']",
+      "[class*='bookmark']",
+      "[class*='star']"
+    ];
+    const seen = new Set();
+    const candidates = [];
+
+    selectors.forEach((selector) => {
+      scope.querySelectorAll(selector).forEach((el) => {
+        if (seen.has(el)) return;
+        seen.add(el);
+        if (!isVisible(el)) return;
+        const rect = el.getBoundingClientRect();
+        const label = elementLabel(el);
+        const className = classText(el);
+        const meta = `${label} ${className} ${el.getAttribute("title") || ""} ${el.getAttribute("aria-label") || ""}`;
+        const exactFavorite = label === "收藏"
+          || el.getAttribute("title") === "收藏"
+          || el.getAttribute("aria-label") === "收藏";
+        const favoriteMeta = /favorite|collect|bookmark|star|follow|interest/i.test(className)
+          || /收藏|感兴趣|关注/.test(meta);
+        const negative = /已收藏|取消收藏|不感兴趣|不合适|举报|转发|打招呼|沟通|全部收藏|收藏牛人|查看|筛选|批量|职位|chat|greet|report|share/i.test(meta)
+          || label.length > 12;
+        if ((!exactFavorite && !favoriteMeta) || negative) return;
+        if (rect.width < 8 || rect.height < 8 || rect.width > 160 || rect.height > 80) return;
+
+        let score = 0;
+        if (exactFavorite) score += 100;
+        if (/favorite|collect|bookmark|star/i.test(className)) score += 30;
+        if (rect.top <= scopeRect.top + Math.max(180, scopeRect.height * 0.22)) score += 25;
+        if (rect.left <= scopeRect.left + Math.max(360, scopeRect.width * 0.45)) score += 10;
+        if (/^(button|a)$/i.test(el.tagName)) score += 12;
+        if (el.getAttribute("role") === "button") score += 12;
+        candidates.push({ el, score });
+      });
+    });
+
+    candidates.sort((a, b) => b.score - a.score);
+    return candidates[0] ? candidates[0].el : null;
+  }
+
+  async function waitForDetailConfirm(scope) {
+    const started = Date.now();
+    while (Date.now() - started < 4500) {
+      if (detectBlockers().length) {
+        return { ok: false, blocked: true, reason: `页面需要人工处理: ${detectBlockers().join(", ")}` };
+      }
+      if (scope) {
+        const confirm = findConfirmElementIn(scope);
+        if (confirm) return { ok: true, detail: describeElement(confirm) };
+      }
+      await sleep(250);
+    }
+    return { ok: false, reason: "点击详情收藏后未看到确认态" };
+  }
+
+  async function tryCloseDetailPanel(scope) {
+    const overlays = findOpenedDetailOverlays();
+    const roots = scope ? [scope, document.body, ...overlays] : [document.body, ...overlays];
+    const nodes = [];
+    for (const root of roots) {
+      if (!root) continue;
+      root.querySelectorAll("button,a,span,div,i,svg,[role='button'],[title],[aria-label],[class*='close'],[class*='Close']").forEach((el) => nodes.push(el));
+    }
+    const close = nodes
+      .filter((el) => {
+        if (!isVisibleLoose(el)) return false;
+        const label = elementLabel(el);
+        const cls = classText(el);
+        const meta = `${label} ${cls} ${el.getAttribute("title") || ""} ${el.getAttribute("aria-label") || ""}`;
+        if (/打招呼|沟通|收藏|举报|转发|不合适|查看|分析器|进度/.test(meta)) return false;
+        if (/^(关闭|×|x)$/i.test(label)) return true;
+        return /关闭|close|dialog-close|popup-close|icon-close|btn-close/i.test(meta);
+      })
+      .sort((a, b) => {
+        const ar = a.getBoundingClientRect();
+        const br = b.getBoundingClientRect();
+        return (br.top - ar.top) || (br.left - ar.left);
+      })[0];
+    if (close) {
+      clickElement(close);
+      await sleep(450);
+    } else {
+      pressEscape();
+      await sleep(300);
+    }
+    if (findOpenedDetailOverlays().length) {
+      pressEscape();
+      await sleep(350);
+    }
+    return findOpenedDetailOverlays().length === 0;
+  }
+
+  function findOpenedDetailOverlays() {
+    const selectors = [
+      ".boss-popup",
+      ".dialog-container",
+      "[class*='drawer']",
+      "[class*='popup']",
+      "[class*='modal']",
+      "[class*='dialog']",
+      "[class*='geek-detail']",
+      "[class*='resume-detail']",
+      "[class*='detail-panel']"
+    ].join(",");
+    return Array.from(document.querySelectorAll(selectors)).filter((el) => {
+      if (!isVisibleLoose(el)) return false;
+      const rect = el.getBoundingClientRect();
+      const text = normalizeText(el.innerText || el.textContent || "");
+      if (rect.width < 180 || rect.height < 120) return false;
+      return /其他相似经历的牛人|工作经历|教育经历|个人优势|求职期望|简历|转发|举报|不合适|收藏/.test(text)
+        || el.querySelector("iframe");
+    });
+  }
+
+  function pressEscape() {
+    const opts = { bubbles: true, cancelable: true, key: "Escape", code: "Escape", keyCode: 27, which: 27 };
+    [document, document.body, window].filter(Boolean).forEach((target) => {
+      try {
+        target.dispatchEvent(new KeyboardEvent("keydown", opts));
+        target.dispatchEvent(new KeyboardEvent("keyup", opts));
+      } catch (_) {}
+    });
+  }
+
+  function describeOpenedDetailCandidates(card, beforeUrl) {
+    const scopes = [];
+    if (location.href !== beforeUrl) scopes.push(`URL已变化: ${location.pathname}`);
+    document.querySelectorAll(".boss-popup,.dialog-container,[class*='drawer'],[class*='popup'],[class*='modal'],[class*='dialog'],[class*='detail'],[class*='resume']").forEach((el) => {
+      if (!isVisibleLoose(el)) return;
+      if (el === card || card.contains(el) || el.contains(card)) return;
+      const rect = el.getBoundingClientRect();
+      const text = normalizeText(el.innerText || el.textContent || "").slice(0, 60);
+      if (rect.width < 160 || rect.height < 80 || text.length < 10) return;
+      scopes.push(`<${el.tagName.toLowerCase()}> class="${classText(el).slice(0, 50)}" text="${text}" rect=${Math.round(rect.left)},${Math.round(rect.top)},${Math.round(rect.width)}x${Math.round(rect.height)}`);
+    });
+    return `详情候选: ${scopes.slice(0, 6).join(" | ") || "无"}`;
+  }
+
+  async function findFavoriteButtonInCardLive(card) {
+    const labeled = findFavoriteButtonInCard(card);
+    if (labeled) return labeled;
+
+    const icons = collectRightIconCandidates(card);
+    const diagnostics = icons.map((icon) => ({ el: icon, context: elementSearchText(icon), tip: "" }));
+    card.__bossRightIconDiagnostics = diagnostics;
+
+    for (let i = 0; i < icons.length; i += 1) {
+      const icon = icons[i];
+      const context = diagnostics[i].context;
+      if (isFavoriteLikeText(context) && !isNegativeFavoriteText(context)) return icon;
+    }
+
+    for (let i = 0; i < Math.min(icons.length, 5); i += 1) {
+      const icon = icons[i];
+      hoverElement(icon);
+      await sleep(280);
+      const tip = collectTooltipText(icon);
+      diagnostics[i].tip = tip;
+      if (isFavoriteLikeText(tip) && !isNegativeFavoriteText(tip)) return icon;
+    }
+
+    return null;
+  }
+
+  function collectRightIconCandidates(card) {
+    const cardRect = card.getBoundingClientRect();
+    const greet = findGreetButton(card);
+    const greetRect = greet ? greet.getBoundingClientRect() : null;
+    const nodes = Array.from(card.querySelectorAll("svg,i,button,a,[role='button'],[title],[aria-label],[class*='icon'],[class*='btn'],[class*='tool'],[class*='favorite'],[class*='collect'],[class*='bookmark'],[class*='star']"))
+      .map((el) => clickableTarget(el, card))
+      .filter(Boolean);
+    const seen = new Set();
+    const out = [];
+
+    for (const el of nodes) {
+      if (seen.has(el)) continue;
+      seen.add(el);
+      if (!isVisibleLoose(el)) continue;
+      if (isNavigationOrFilterElement(el)) continue;
+      if (greet && (el === greet || greet.contains(el) || el.contains(greet))) continue;
+      if (!isPotentialActionControl(el)) continue;
+
+      const rect = el.getBoundingClientRect();
+      const context = elementSearchText(el);
+      if (rect.width < 8 || rect.height < 8 || rect.width > 96 || rect.height > 96) continue;
+      if (greetRect) {
+        const cy = rect.top + rect.height / 2;
+        const gy = greetRect.top + greetRect.height / 2;
+        if (Math.abs(cy - gy) > Math.max(30, greetRect.height * 1.1)) continue;
+        if (rect.right > greetRect.left + 8) continue;
+        if (rect.left < greetRect.left - 180) continue;
+      } else {
+        if (rect.left < cardRect.left + cardRect.width * 0.72) continue;
+        if (rect.top < cardRect.top - 6 || rect.top > cardRect.top + Math.min(96, cardRect.height * 0.45)) continue;
+      }
+      out.push(el);
+    }
+
+    out.sort((a, b) => {
+      const ar = a.getBoundingClientRect();
+      const br = b.getBoundingClientRect();
+      if (greetRect) {
+        return Math.abs(greetRect.left - ar.right) - Math.abs(greetRect.left - br.right);
+      }
+      return br.left - ar.left;
+    });
+    return out;
+  }
+
+  function clickableTarget(el, card) {
+    const direct = el.closest("button,a,[role='button']");
+    if (direct && card.contains(direct) && isSmallCardControl(direct, card)) return direct;
+
+    let node = el;
+    for (let depth = 0; node && node !== card && depth < 4; depth += 1, node = node.parentElement) {
+      if (!card.contains(node)) return null;
+      if (isSmallCardControl(node, card) && isPotentialActionControl(node)) {
+        const text = elementSearchText(node);
+        if (/icon|btn|button|svg|action|operate|tool|favorite|collect|bookmark|star|follow|interest/i.test(text) || /^(svg|i|button|a)$/.test(node.tagName.toLowerCase())) {
+          return node;
+        }
+      }
+    }
+    return isSmallCardControl(el, card) && isPotentialActionControl(el) ? el : null;
+  }
+
+  function isPotentialActionControl(el) {
+    if (!el) return false;
+    const tag = el.tagName.toLowerCase();
+    const meta = [
+      classText(el),
+      el.getAttribute("role") || "",
+      el.getAttribute("title") || "",
+      el.getAttribute("aria-label") || "",
+      el.getAttribute("data-title") || "",
+      el.getAttribute("data-tip") || "",
+      el.getAttribute("data-tooltip") || "",
+      el.getAttribute("data-type") || ""
+    ].join(" ");
+    return /^(svg|i|button|a)$/.test(tag)
+      || el.getAttribute("role") === "button"
+      || /icon|btn|button|tooltip|tool-tip|action|operate|favorite|collect|bookmark|star|follow|interest|svg/i.test(meta)
+      || el.getAttribute("tabindex") !== null
+      || typeof el.onclick === "function";
+  }
+
+  function isSmallCardControl(el, card) {
+    if (!el || !card.contains(el)) return false;
+    const rect = el.getBoundingClientRect();
+    const cardRect = card.getBoundingClientRect();
+    return rect.width >= 8
+      && rect.height >= 8
+      && rect.width <= 96
+      && rect.height <= 96
+      && rect.left >= cardRect.left + cardRect.width * 0.5
+      && rect.top >= cardRect.top - 8
+      && rect.bottom <= cardRect.bottom + 8;
+  }
+
+  function findGreetButton(card) {
+    const nodes = Array.from(card.querySelectorAll("button,a,span,[role='button'],[title],[aria-label],[class*='btn']"));
+    return nodes.find((el) => isVisibleLoose(el) && /打招呼|沟通|greet|chat/i.test(elementSearchText(el))) || null;
+  }
+
+  function collectTooltipText(anchor) {
+    const selectors = [
+      "[role='tooltip']",
+      "[class*='tooltip']",
+      "[class*='tool-tip']",
+      "[class*='popover']",
+      "[class*='popper']",
+      "[class*='tips']",
+      "[class*='tip']"
+    ].join(",");
+    const parts = [];
+    const anchorRect = anchor && anchor.getBoundingClientRect ? anchor.getBoundingClientRect() : null;
+    document.querySelectorAll(selectors).forEach((el) => {
+      if (!isVisibleLoose(el)) return;
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 360 || rect.height > 180) return;
+      if (anchorRect) {
+        const cx = rect.left + rect.width / 2;
+        const cy = rect.top + rect.height / 2;
+        const ax = anchorRect.left + anchorRect.width / 2;
+        const ay = anchorRect.top + anchorRect.height / 2;
+        if (Math.abs(cx - ax) > 260 || Math.abs(cy - ay) > 180) return;
+      }
+      const text = normalizeText(elementLabel(el));
+      if (text && text.length <= 80) parts.push(text);
+    });
+    return parts.join(" ");
+  }
+
+  function isFavoriteLikeText(text) {
+    return /收藏|感兴趣|关注|favorite|collect|bookmark|star|interest|follow/i.test(String(text || ""));
+  }
+
+  function isNegativeFavoriteText(text) {
+    return /已收藏|取消收藏|不感兴趣|不合适|屏蔽|举报|打招呼|沟通|chat|greet|message|talk|block|report|hide|shield/i.test(String(text || ""));
+  }
+
+  function elementSearchText(el) {
+    const parts = [];
+    let node = el;
+    for (let depth = 0; node && depth < 4; depth += 1, node = node.parentElement) {
+      const rect = node.getBoundingClientRect();
+      const tag = node.tagName.toLowerCase();
+      const compact = rect.width <= 112 && rect.height <= 112;
+      const interactive = tag === "button" || tag === "a" || node.getAttribute("role") === "button";
+      const label = elementLabel(node);
+      if (node === el || interactive || (compact && label.length <= 40)) {
+        parts.push(label);
+      }
+      parts.push(classText(node));
+      ["title", "aria-label", "data-title", "data-tip", "data-tooltip", "data-name", "data-type", "data-click"].forEach((name) => {
+        parts.push(node.getAttribute(name) || "");
+      });
+      if (node.querySelectorAll && (node === el || compact || interactive)) {
+        node.querySelectorAll("use").forEach((use) => {
+          parts.push(use.getAttribute("href") || use.getAttribute("xlink:href") || "");
+        });
+      }
+      if (depth >= 2 && !compact && !interactive) break;
+    }
+    return normalizeText(parts.join(" "));
+  }
+
+  function classText(el) {
+    const value = el && el.className;
+    if (!value) return "";
+    if (typeof value === "string") return value;
+    if (typeof value.baseVal === "string") return value.baseVal;
+    return String(value);
+  }
+
+  function describeRightIconCandidates(card) {
+    const diagnostics = Array.isArray(card.__bossRightIconDiagnostics)
+      ? card.__bossRightIconDiagnostics.filter((item) => item && item.el && document.contains(item.el)).slice(0, 8)
+      : collectRightIconCandidates(card).slice(0, 8).map((el) => ({ el, context: elementSearchText(el), tip: "" }));
+    if (!diagnostics.length) return "右侧图标候选: 无";
+    const values = diagnostics.map((item, index) => {
+      const el = item.el;
+      const rect = el.getBoundingClientRect();
+      const text = String(item.context || elementSearchText(el)).slice(0, 80);
+      const tip = item.tip ? ` tip="${String(item.tip).slice(0, 60)}"` : "";
+      return `#${index + 1}<${el.tagName.toLowerCase()}> text="${text}"${tip} rect=${Math.round(rect.left)},${Math.round(rect.top)},${Math.round(rect.width)}x${Math.round(rect.height)}`;
+    });
+    return `右侧图标候选: ${values.join(" | ")}`;
+  }
+
+  function normalizeText(text) {
+    return String(text || "").replace(/\s+/g, " ").trim();
+  }
+
+  function extractCandidateName(text) {
+    const stopWords = /^(收藏|沟通|立即沟通|查看|查看简历|推荐|活跃|在线|刚刚活跃|今日活跃|求职期望|工作经历|教育经历|面议|薪资面议|优势|教师|老师)$/;
+    const parts = String(text || "")
+      .split(/[\n\r|·]+|\s{2,}/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    for (const raw of parts.slice(0, 8)) {
+      let line = raw.replace(/^\d+\s*/, "").trim();
+      line = line.split(/\s+/)[0] || line;
+      line = line.replace(/[，,。:：].*$/, "").trim();
+      if (!line || stopWords.test(line)) continue;
+      if (/面议|薪|元|k|K|\d|岁|年|经验|本科|硕士|博士|在线|活跃|收藏|沟通|查看/.test(line)) continue;
+      if (/^[\u4e00-\u9fa5A-Za-z][\u4e00-\u9fa5A-Za-z·._-]{1,20}$/.test(line)) return line;
+    }
+    const m = String(text || "").match(/(?:面议\s+)?([\u4e00-\u9fa5A-Za-z][\u4e00-\u9fa5A-Za-z·._-]{1,20})\s+(?:\d{1,2}岁|刚刚活跃|在线|本科|硕士|博士)/);
+    return m ? m[1] : "";
+  }
+
+  function extractCandidateNameFromCard(card, text) {
+    const nameEl = card.querySelector(".name, [class*='name'], [class*='geek-name'], [class*='user-name']");
+    if (nameEl) {
+      const value = normalizeText(nameEl.innerText || nameEl.textContent || "");
+      if (value && !/面议|薪|元|岁|本科|硕士|博士|在线|活跃/.test(value) && value.length <= 24) {
+        return value;
+      }
+    }
+    return extractCandidateName(text);
+  }
+
+  function describeCard(card, text) {
+    const rect = card.getBoundingClientRect();
+    return `DOM卡片 text="${String(text || "").slice(0, 80)}" rect=${Math.round(rect.left)},${Math.round(rect.top)},${Math.round(rect.width)}x${Math.round(rect.height)}`;
+  }
+
+  function dedupeDomCandidates(items) {
+    const byKey = new Map();
+    for (const item of items) {
+      const rect = item.card.getBoundingClientRect();
+      const key = candidateDedupeKey(item);
+      const prev = byKey.get(key);
+      if (!prev) {
+        byKey.set(key, item);
+        continue;
+      }
+      const prevRect = prev.card.getBoundingClientRect();
+      if ((rect.width * rect.height) > (prevRect.width * prevRect.height)) {
+        byKey.set(key, item);
+      }
+    }
+    return Array.from(byKey.values()).sort((a, b) => {
+      const ar = a.card.getBoundingClientRect();
+      const br = b.card.getBoundingClientRect();
+      return ar.top - br.top || ar.left - br.left;
+    });
+  }
+
+  function candidateDedupeKey(item) {
+    const text = normalizeText(item.text || "");
+    const name = normalizeText(item.name || extractCandidateName(text) || "");
+    const age = (text.match(/\d{1,2}\s*岁/) || [""])[0].replace(/\s+/g, "");
+    const degree = (text.match(/本科|硕士|博士|研究生|大专/) || [""])[0];
+    const expect = (text.match(/期望\s*([^\s]{2,24})/) || ["", ""])[1];
+    const advantage = text.replace(/\s+/g, "").slice(0, 120);
+    return `${name}|${age}|${degree}|${expect}|${advantage}`;
+  }
+
+  function isInCurrentViewport(el) {
+    const rect = el.getBoundingClientRect();
+    const viewportH = window.innerHeight || document.documentElement.clientHeight || 0;
+    const viewportW = window.innerWidth || document.documentElement.clientWidth || 0;
+    return rect.width > 0
+      && rect.height > 0
+      && rect.top >= 40
+      && rect.bottom <= viewportH - 40
+      && rect.right > 120
+      && rect.left < viewportW - 20;
+  }
+
+  function describeClickableSamples(scope) {
+    const samples = [];
+    const scopeRect = scope.getBoundingClientRect();
+    const nodes = Array.from(scope.querySelectorAll("button,a,span,[role='button'],[title],[aria-label],svg,i,[class*='icon'],[class*='btn']"))
+      .sort((a, b) => {
+        const ar = a.getBoundingClientRect();
+        const br = b.getBoundingClientRect();
+        const aRight = ar.left > scopeRect.left + scopeRect.width * 0.55 ? 0 : 1;
+        const bRight = br.left > scopeRect.left + scopeRect.width * 0.55 ? 0 : 1;
+        return aRight - bRight || br.left - ar.left;
+      });
+    for (const el of nodes) {
+      if (samples.length >= 16) break;
+      if (!isVisibleLoose(el)) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 6 || rect.height < 6) continue;
+      const label = elementLabel(el);
+      const cls = classText(el);
+      const title = String(el.getAttribute("title") || "");
+      const aria = String(el.getAttribute("aria-label") || "");
+      const meta = elementSearchText(el).slice(0, 60);
+      samples.push(`<${el.tagName.toLowerCase()}> text="${label.slice(0, 20)}" title="${title.slice(0, 20)}" aria="${aria.slice(0, 20)}" class="${cls.slice(0, 40)}" meta="${meta}" rect=${Math.round(rect.left)},${Math.round(rect.top)},${Math.round(rect.width)}x${Math.round(rect.height)}`);
+    }
+    return `卡片可点元素样本: ${samples.join(" | ") || "无"}`;
+  }
+
+  async function collectLiveRecommendCandidates(jobId, pages, cfg, logsOut) {
+    const out = [];
+    const seen = new Set();
+    let emptyStreak = 0;
+    for (let page = 1; page <= pages && out.length < Math.max(limit * 8, 30); page += 1) {
+      const listResult = await fetchRecommendPage(jobId, page);
+      if (listResult.blocked) {
+        return out;
+      }
+      if (!listResult.ok) {
+        logsOut.push(`推荐接口 p${page} 失败: ${listResult.reason || "未知"}`);
+        break;
+      }
+      logsOut.push(`推荐接口 p${page}: ${listResult.list.length} 人`);
+      if (!listResult.list.length) {
+        emptyStreak += 1;
+        if (emptyStreak >= 2) break;
+      } else {
+        emptyStreak = 0;
+      }
+      for (let i = 0; i < listResult.list.length; i += 1) {
+        const parsed = parseRecommendItem(listResult.list[i], jobId, page, i + 1);
+        if (!parsed) continue;
+        const key = `${parsed.geekId}|${parsed.securityId}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        parsed.result = evaluateCandidate(parsed, cfg);
+        out.push(parsed);
+      }
+      await sleep(350 + Math.floor(Math.random() * 300));
+    }
+    return out;
+  }
+
+  async function fetchRecommendPage(jobId, page) {
+    const endpoint = `/wapi/zpjob/rec/geek/list?age=16,-1&activation=0&recentNotView=0&gender=0&exchangeResumeWithColleague=0&degree=0&intention=0&experience=0&salary=0&jobId=${encodeURIComponent(jobId)}&page=${page}&coverScreenMemory=0&cardType=0`;
+    try {
+      const resp = await fetch(endpoint, {
+        credentials: "include",
+        headers: {
+          "Accept": "application/json, text/plain, */*",
+          "X-Requested-With": "XMLHttpRequest",
+          "Referer": location.href
+        }
+      });
+      const raw = await resp.text();
+      let data = null;
+      try { data = JSON.parse(raw); } catch (_) {}
+      if (!resp.ok) {
+        if (resp.status === 401 || resp.status === 403) {
+          return { ok: false, blocked: true, reason: `推荐接口登录失效 HTTP ${resp.status}` };
+        }
+        return { ok: false, reason: `HTTP ${resp.status}` };
+      }
+      return { ok: true, list: (((data || {}).zpData || {}).geekList) || [] };
+    } catch (error) {
+      return { ok: false, reason: error && error.message ? error.message : String(error) };
+    }
+  }
+
+  function parseRecommendItem(item, jobId, page, index) {
+    const card = (item && item.geekCard) || {};
+    const geekId = item.encryptGeekId || card.encryptGeekId || card.encGeekId || "";
+    const securityId = card.securityId || item.securityId || "";
+    const name = card.geekName || item.geekName || "";
+    if (!geekId || !securityId || !name) return null;
+    const parts = [
+      name,
+      card.activeTimeDesc || item.activeTimeDesc || "",
+      card.ageDesc || "",
+      card.geekWorkYear || "",
+      card.geekDegree || "",
+      card.expectLocationName || "",
+      card.expectPositionName || "",
+      ((card.geekDesc || {}).content) || "",
+      ((card.middleContent || {}).content) || ""
+    ];
+    for (const edu of card.geekEdus || []) {
+      parts.push(edu.school || "", edu.major || "", edu.degreeName || "", edu.startDate || "", edu.endDate || "");
+    }
+    for (const work of (card.geekWorks || []).slice(0, 3)) {
+      parts.push(work.company || "", work.positionName || "", work.workPerformance || "");
+    }
+    const text = parts.filter(Boolean).join("\n");
+    return {
+      name,
+      geekId,
+      securityId,
+      jobId,
+      page,
+      index,
+      source: "recommend",
+      text
+    };
+  }
+
+  function evaluateCandidate(candidate, cfg) {
+    const text = String(candidate.text || "");
+    const edu = checkEducation(text, cfg);
+    const english = checkEnglish(text, cfg);
+    const age = checkAge(text, cfg);
+    const eligible = edu.ok && english.ok && age.ok;
+    const reasons = [];
+    if (!edu.ok) reasons.push(edu.reason);
+    if (!english.ok) reasons.push(english.reason);
+    if (!age.ok) reasons.push(age.reason);
+    return {
+      eligible,
+      reason: reasons.join(" | "),
+      summary: [edu.reason, english.reason, age.reason].filter(Boolean).join("; ")
+    };
+  }
+
+  function checkEducation(text, cfg) {
+    const lower = text.toLowerCase();
+    const keywords = cfg.educationKeywords || [];
+    const ok = keywords.some((kw) => lower.includes(String(kw).toLowerCase()));
+    return ok ? { ok: true, reason: "学历达标" } : { ok: false, reason: "学历关键词未命中" };
+  }
+
+  function checkEnglish(text, cfg) {
+    const lower = text.toLowerCase();
+    const keywords = cfg.englishKeywords || [];
+    const matched = keywords.filter((kw) => lower.includes(String(kw).toLowerCase()));
+    if (!matched.length) return { ok: false, reason: "未找到英语能力关键词" };
+    const thresholds = cfg.scoreThresholds || {};
+    for (const exam of Object.keys(thresholds)) {
+      if (!matched.some((kw) => String(kw).toLowerCase().includes(exam.toLowerCase()))) continue;
+      const score = extractScore(text, exam);
+      if (score != null && score < Number(thresholds[exam])) {
+        return { ok: false, reason: `${exam} 分数 ${score} 低于阈值 ${thresholds[exam]}` };
+      }
+    }
+    return { ok: true, reason: `英语能力: ${matched.slice(0, 3).join(", ")}` };
+  }
+
+  function checkAge(text, cfg) {
+    const maxAge = Number(cfg.maxAge || 45);
+    const match = String(text).match(/(\d{1,2})\s*岁/);
+    if (!match) return { ok: true, reason: "未找到年龄信息" };
+    const age = Number(match[1]);
+    if (!Number.isFinite(age) || age < 16 || age > 70) return { ok: true, reason: "年龄无法解析" };
+    return age <= maxAge
+      ? { ok: true, reason: `年龄 ${age} <= ${maxAge}` }
+      : { ok: false, reason: `年龄 ${age} > ${maxAge}` };
+  }
+
+  function extractScore(text, exam) {
+    const escaped = String(exam).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const patterns = [
+      new RegExp(`${escaped}\\s*[:：]?\\s*(\\d+(?:\\.\\d+)?)`, "i"),
+      new RegExp(`${escaped}\\s*成绩\\s*[:：]?\\s*(\\d+(?:\\.\\d+)?)`, "i"),
+      new RegExp(`(\\d+(?:\\.\\d+)?)\\s*分?\\s*(?:的|，)?\\s*${escaped}`, "i")
+    ];
+    for (const pattern of patterns) {
+      const match = text.match(pattern);
+      if (match) return Number(match[1]);
+    }
+    return null;
+  }
+
+  async function favoriteLiveCandidate(candidate, jobId) {
+    const parsed = {
+      geekId: candidate.geekId,
+      securityId: candidate.securityId,
+      jobId,
+      source: "recommend"
+    };
+    const found = await findLiveRecommendCard(parsed, candidate);
+    if (found.card) {
+      const already = findConfirmElementIn(found.card);
+      if (already) {
+        return {
+          ok: true,
+          already: true,
+          method: "实时推荐列表已收藏",
+          detail: `${found.detail}; ${describeElement(already)}`
+        };
+      }
+
+      const button = await findFavoriteButtonInCardLive(found.card);
+      if (button) {
+        const clickedInfo = describeElement(button);
+        clickElement(button);
+        const confirm = await waitForCardConfirm(found.card);
+        if (confirm.blocked) return confirm;
+        if (confirm.ok) {
+          return {
+            ok: true,
+            method: "实时推荐列表DOM",
+            detail: `${found.detail}; ${clickedInfo}`
+          };
+        }
+        return {
+          ok: false,
+          reason: confirm.reason || "点击推荐卡片收藏后未看到确认态",
+          detail: `${found.detail}; ${clickedInfo}`
+        };
+      }
+      return {
+        ok: false,
+        reason: "实时推荐卡片内未找到可信收藏按钮",
+        detail: `${found.detail || ""}; ${describeRightIconCandidates(found.card)}`
+      };
+    }
+
+    const api = await favoriteByRecruitApi({
+      geekId: candidate.geekId,
+      securityId: candidate.securityId,
+      bossJobId: jobId,
+      source: "recommend"
+    });
+    if (api.blocked) return api;
+    if (api.ok) {
+      return {
+        ok: true,
+        method: "实时推荐接口",
+        detail: `p${candidate.page}#${candidate.index}; ${api.detail || ""}`
+      };
+    }
+    return {
+      ...api,
+      detail: `${found.detail || "未找到卡片"}; 接口备用: ${api.detail || api.reason || ""}`
+    };
+  }
+
+  async function findLiveRecommendCard(parsed, candidate) {
+    if (candidate.page && candidate.page > 1) {
+      scrollRecommendListToTop();
+      await loadRecommendPage(candidate.page);
+    }
+    const deadline = Date.now() + 9000;
+    let rounds = 0;
+    let lastDetail = "";
+    while (Date.now() < deadline && rounds < 8) {
+      const result = scanRecommendCards(parsed, candidate);
+      if (result.card) return result;
+      lastDetail = result.detail || lastDetail;
+      scrollRecommendList();
+      await sleep(650 + Math.floor(Math.random() * 300));
+      rounds += 1;
+    }
+    return { card: null, detail: lastDetail || "扫描推荐列表后未命中" };
+  }
+
+  function scanRecommendCards(parsed, candidate) {
+    const roots = [
+      ...document.querySelectorAll("li, [class*='geek-card'], [class*='card-item'], [class*='card'], [class*='geek-item'], [class*='recommend-item']")
+    ].filter(isVisibleLoose);
+    const name = String(candidate.name || "").trim();
+    const geekId = String(parsed.geekId || "");
+    let best = null;
+    let bestScore = 0;
+    let scanned = 0;
+
+    for (const el of roots) {
+      const text = (el.innerText || el.textContent || "").trim();
+      if (text.length < 8 || text.length > 2500) continue;
+      if (isNavigationOrFilterElement(el)) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 180 || rect.height < 60) continue;
+      if (rect.height > Math.max(620, window.innerHeight * 0.82)) continue;
+      scanned += 1;
+      const html = el.outerHTML || "";
+      let score = 0;
+      if (name && text.includes(name)) score += 80;
+      if (geekId && html.includes(geekId)) score += 120;
+      if (/活跃|岁|本科|硕士|博士|经验|求职|期望|在线/.test(text)) score += 20;
+      if (/收藏|沟通|查看|简历/.test(text)) score += 10;
+      if (rect.width >= 240 && rect.height >= 80) score += 10;
+      score -= Math.max(0, Math.floor((rect.height - 240) / 40));
+      if (score > bestScore) {
+        best = el;
+        bestScore = score;
+      }
+    }
+
+    if (best && bestScore >= 90) {
+      best.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+      return {
+        card: best,
+        detail: `推荐卡片命中 score=${bestScore} text="${(best.innerText || "").replace(/\s+/g, " ").slice(0, 80)}"`
+      };
+    }
+    return { card: null, detail: `已扫描 ${scanned} 个候选卡片，最高分 ${bestScore}` };
+  }
+
+  function findFavoriteButtonInCard(card) {
+    const selectors = [
+      "button",
+      "a",
+      "span",
+      "[role='button']",
+      "[title]",
+      "[aria-label]",
+      "[class*='favorite']",
+      "[class*='collect']",
+      "[class*='bookmark']",
+      "[class*='star']"
+    ];
+    const seen = new Set();
+    const candidates = [];
+    selectors.forEach((selector) => {
+      card.querySelectorAll(selector).forEach((el) => {
+        if (seen.has(el)) return;
+        seen.add(el);
+        if (!isVisible(el)) return;
+        if (isNavigationOrFilterElement(el)) return;
+        const label = elementLabel(el);
+        const className = String(el.className || "");
+        const title = String(el.getAttribute("title") || "");
+        const aria = String(el.getAttribute("aria-label") || "");
+        const positive = label === "收藏"
+          || title === "收藏"
+          || aria === "收藏"
+          || /favorite|collect|bookmark|star/i.test(className);
+        const negative = /已收藏|取消收藏|查看全部|暂无|筛选|批量|职位/.test(label)
+          || label.length > 16;
+        if (!positive || negative) return;
+        const rect = el.getBoundingClientRect();
+        candidates.push({ el, score: scoreElement(el, rect, label, className) });
+      });
+    });
+    candidates.sort((a, b) => b.score - a.score);
+    return candidates[0] ? candidates[0].el : null;
+  }
+
+  function findConfirmElementIn(scope) {
+    const nodes = scope.querySelectorAll("button,a,span,div,[title],[aria-label]");
+    for (const el of nodes) {
+      if (!isVisible(el)) continue;
+      const label = elementLabel(el);
+      const title = String(el.getAttribute("title") || "");
+      const aria = String(el.getAttribute("aria-label") || "");
+      if (/^(已收藏|取消收藏)$/.test(label) || /已收藏|取消收藏/.test(`${title} ${aria}`)) {
+        return el;
+      }
+    }
+    return null;
+  }
+
+  async function waitForCardConfirm(card) {
+    const started = Date.now();
+    while (Date.now() - started < 4500) {
+      if (detectBlockers().length) {
+        return { ok: false, blocked: true, reason: `页面需要人工处理: ${detectBlockers().join(", ")}` };
+      }
+      if (findConfirmElementIn(card)) return { ok: true };
+      await sleep(250);
+    }
+    return { ok: false, reason: "点击候选人卡片收藏后未看到确认态" };
+  }
+
+  function loadRecommendPage(page) {
+    if (!page || page <= 1) return Promise.resolve();
+    return (async () => {
+      for (let i = 1; i < page; i += 1) {
+        const clicked = clickNextRecommendPage();
+        if (!clicked) return;
+        await sleep(900 + Math.floor(Math.random() * 350));
+      }
+    })();
+  }
+
+  function clickNextRecommendPage() {
+    const candidates = Array.from(document.querySelectorAll("button,a,li,span"))
+      .filter(isVisible)
+      .filter((el) => {
+        const label = elementLabel(el);
+        const cls = String(el.className || "");
+        if (/disabled|disable/.test(cls) || el.getAttribute("disabled") !== null) return false;
+        return /下一页|next|›|>/.test(label) || /next/.test(cls);
+      });
+    const btn = candidates[0];
+    if (!btn) return false;
+    clickElement(btn);
+    return true;
+  }
+
+  function scrollRecommendListToTop() {
+    const targets = scrollTargets();
+    targets.forEach((target) => {
+      target.scrollTo({ top: 0, behavior: "instant" });
+    });
+  }
+
+  function scrollRecommendList() {
+    scrollTargets().forEach((target) => {
+      target.scrollTo({ top: Math.min(target.scrollTop + Math.max(420, target.clientHeight * 0.8), target.scrollHeight), behavior: "instant" });
+    });
+  }
+
+  function scrollTargets() {
+    const targets = [document.scrollingElement || document.documentElement];
+    document.querySelectorAll("[class*='list'], [class*='content'], [class*='main'], [class*='scroll']").forEach((el) => {
+      const style = getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 240 || rect.height < 220) return;
+      if (!/(auto|scroll)/.test(`${style.overflowY} ${style.overflow}`)) return;
+      if (el.scrollHeight > el.clientHeight + 60) targets.push(el);
+    });
+    return Array.from(new Set(targets));
+  }
+
+  function describeElement(el) {
+    const rect = el.getBoundingClientRect();
+    const label = elementLabel(el);
+    return `元素 <${el.tagName.toLowerCase()}> text="${label.slice(0, 40)}" class="${String(el.className || "").slice(0, 80)}" rect=${Math.round(rect.left)},${Math.round(rect.top)},${Math.round(rect.width)}x${Math.round(rect.height)}`;
+  }
+
+  function scoreElement(el, rect, label, className) {
+    let score = 0;
+    const tag = el.tagName.toLowerCase();
+    if (tag === "button") score += 35;
+    if (el.getAttribute("role") === "button") score += 25;
+    if (tag === "a" || tag === "span") score += 10;
+    if (label === "收藏") score += 40;
+    if (/favorite|collect|bookmark|star/i.test(className)) score += 25;
+    if (rect.width <= 220 && rect.height <= 80) score += 15;
+    if (rect.top >= 0 && rect.top <= window.innerHeight) score += 10;
+    return score;
+  }
+
+  function isNavigationOrFilterElement(el) {
+    const rect = el.getBoundingClientRect();
+    const label = elementLabel(el);
+    const selector = [
+      "nav",
+      "header",
+      "aside",
+      "[class*='menu']",
+      "[class*='nav']",
+      "[class*='sidebar']",
+      "[class*='tab']",
+      "[class*='filter']",
+      "[class*='search']",
+      "[class*='dropdown']"
+    ].join(",");
+    if (el.closest(selector)) return true;
+    if (rect.top < 240 && /收藏|全部|新招呼|沟通中|已约面|已获取简历|已交换电话|已交换微信/.test(label)) return true;
+    if (/全部|新招呼|沟通中|已约面|已获取简历|已交换电话|已交换微信|未读|批量|筛选|全部职位/.test(label)) return true;
+    return false;
+  }
+
+  function elementLabel(el) {
+    return [
+      el.innerText || el.textContent || "",
+      el.getAttribute("title") || "",
+      el.getAttribute("aria-label") || ""
+    ].join(" ").replace(/\s+/g, " ").trim();
+  }
+
+  function isVisible(el) {
+    const style = getComputedStyle(el);
+    const rect = el.getBoundingClientRect();
+    return style.display !== "none"
+      && style.visibility !== "hidden"
+      && rect.width > 0
+      && rect.height > 0
+      && rect.width * rect.height < 60000;
+  }
+
+  function isVisibleLoose(el) {
+    const style = getComputedStyle(el);
+    const rect = el.getBoundingClientRect();
+    return style.display !== "none"
+      && style.visibility !== "hidden"
+      && rect.width > 0
+      && rect.height > 0;
+  }
+
+  function clickElement(el) {
+    el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    const rect = el.getBoundingClientRect();
+    const cx = rect.left + Math.max(1, rect.width / 2);
+    const cy = rect.top + Math.max(1, rect.height / 2);
+    const opts = { bubbles: true, cancelable: true, view: window, button: 0, clientX: cx, clientY: cy };
+    ["mouseover", "mousemove", "mousedown", "mouseup", "click"].forEach((type) => {
+      el.dispatchEvent(new MouseEvent(type, opts));
+    });
+  }
+
+  function hoverElement(el) {
+    el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    const rect = el.getBoundingClientRect();
+    const cx = rect.left + Math.max(1, rect.width / 2);
+    const cy = rect.top + Math.max(1, rect.height / 2);
+    const opts = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy };
+    ["mouseover", "mouseenter", "mousemove"].forEach((type) => {
+      el.dispatchEvent(new MouseEvent(type, opts));
+    });
+  }
+
+  async function favoriteByRecruitApi(candidate) {
+    const attempts = uniqueAttempts([
+      { source: "recommend", jobId: candidate.bossJobId || candidate.jobId || "" },
+      { source: "0", jobId: candidate.bossJobId || candidate.jobId || "" },
+      { source: "0", jobId: "" }
+    ]);
+    const zpToken = readCookie("bst");
+    let lastFailure = null;
+
+    for (const attempt of attempts) {
+      const form = new URLSearchParams();
+      form.set("geekId", candidate.geekId || "");
+      form.set("securityId", candidate.securityId || "");
+      form.set("source", attempt.source);
+      if (attempt.jobId) form.set("jobId", attempt.jobId);
+      try {
+        const resp = await fetch("/wapi/zprecruit/chat/favorite/add", {
+          method: "POST",
+          credentials: "include",
+          headers: {
+            "Accept": "application/json, text/plain, */*",
+            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+            "X-Requested-With": "XMLHttpRequest",
+            "Referer": location.href,
+            ...(zpToken ? { "zp_token": zpToken } : {})
+          },
+          body: form.toString()
+        });
+        const raw = await resp.text();
+        let data = null;
+        try { data = JSON.parse(raw); } catch (_) {}
+        if (!resp.ok) {
+          if (resp.status === 401 || resp.status === 403) {
+            return { ok: false, blocked: true, reason: `接口登录失效 HTTP ${resp.status}` };
+          }
+          lastFailure = { ok: false, reason: `接口 HTTP ${resp.status}`, detail: raw.slice(0, 200) };
+          continue;
+        }
+        const code = data && (data.code ?? (data.zpData && data.zpData.code));
+        const message = data && (data.message || data.msg || (data.zpData && (data.zpData.message || data.zpData.msg)) || "");
+        if (code === 0 || code === "0") {
+          return {
+            ok: true,
+            detail: `接口 code=0 source=${attempt.source}${attempt.jobId ? ` jobId=${attempt.jobId}` : ""}${message ? ` msg=${message}` : ""}`
+          };
+        }
+        if (/登录|登陆|认证|验证|captcha|token/i.test(message || raw)) {
+          return { ok: false, blocked: true, reason: `接口提示登录/验证问题: ${message || raw.slice(0, 100)}` };
+        }
+        lastFailure = {
+          ok: false,
+          reason: `接口业务失败 source=${attempt.source} code=${code ?? "?"}${message ? ` ${message}` : ""}`,
+          detail: raw.slice(0, 260)
+        };
+      } catch (error) {
+        lastFailure = { ok: false, reason: `接口异常: ${error && error.message ? error.message : String(error)}` };
+      }
+    }
+    return lastFailure || { ok: false, reason: "接口不可用" };
+  }
+
+  function uniqueAttempts(attempts) {
+    const seen = new Set();
+    return attempts.filter((attempt) => {
+      const key = `${attempt.source}|${attempt.jobId || ""}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  }
+
+  function currentRecommendJobId() {
+    try {
+      const params = new URL(location.href).searchParams;
+      return params.get("jobid") || params.get("jobId") || "";
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function isRecommendPage() {
+    return location.pathname.includes("/web/frame/recommend")
+      || location.pathname.includes("/web/chat/recommend")
+      || /推荐牛人/.test(document.body ? document.body.innerText || "" : "");
+  }
+
+  function detectBlockers() {
+    const text = document.body ? document.body.innerText || "" : "";
+    const blockers = [];
+    const securityHints = ["安全验证", "身份验证", "验证码", "拖动滑块", "滑块验证", "人机验证", "访问异常", "操作频繁"];
+    const loginHints = ["登录/注册", "扫码登录", "登录后继续", "当前登录状态已失效", "求职登录", "注册登录"];
+    const recruiterHints = ["职位管理", "推荐牛人", "牛人管理", "沟通", "意向沟通"];
+    if (securityHints.some((hint) => text.includes(hint))) blockers.push("安全验证/验证码");
+    if (loginHints.some((hint) => text.includes(hint)) && !recruiterHints.some((hint) => text.includes(hint))) {
+      blockers.push("登录失效或待登录");
+    }
+    return blockers;
+  }
+
+  function readCookie(name) {
+    const prefix = `${name}=`;
+    return document.cookie.split(";").map((s) => s.trim()).find((s) => s.startsWith(prefix))?.slice(prefix.length) || "";
+  }
+
+  function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+  } catch (error) {
+    const text = error && (error.stack || error.message) ? (error.stack || error.message) : String(error);
+    return {
+      liveMode: true,
+      ok: false,
+      error: text.slice(0, 500),
+      url: location.href,
+      isRecommendFrame: location.pathname.includes("/web/frame/recommend"),
+      scanned: 0,
+      eligible: 0,
+      logs: [`实时脚本异常: ${text.slice(0, 300)}`]
+    };
+  }
+}
+
+async function diagnoseCurrentPage() {
+  if (!location.href.includes("zhipin.com")) {
+    return { ok: false, error: `不是 BOSS 页面: ${location.href}` };
+  }
+
+  const text = document.body ? document.body.innerText || "" : "";
+  const scope = findCandidateScope();
+  const favoriteLike = collectFavoriteLike(scope || document.body).slice(0, 8);
+  const recommendProbe = await probeRecommendSample();
+  return {
+    ok: true,
+    url: location.href,
+    isRecommendFrame: location.pathname.includes("/web/frame/recommend"),
+    path: location.pathname,
+    pageKind: pageKind(),
+    textLength: text.length,
+    blockers: detectBlockers(),
+    hasCandidateScope: !!scope,
+    favoriteLike,
+    recommendProbe
+  };
+
+  function collectFavoriteLike(scopeNode) {
+    if (!scopeNode) return [];
+    const out = [];
+    const seen = new Set();
+    const selectors = "button,a,span,[role='button'],[title],[aria-label],[class*='favorite'],[class*='collect'],[class*='bookmark'],[class*='star']";
+    scopeNode.querySelectorAll(selectors).forEach((el) => {
+      if (seen.has(el)) return;
+      seen.add(el);
+      if (!isVisible(el)) return;
+      const label = elementLabel(el);
+      const className = String(el.className || "");
+      const looksFavorite = /收藏|favorite|collect|bookmark|star/i.test(`${label} ${className} ${el.getAttribute("title") || ""} ${el.getAttribute("aria-label") || ""}`);
+      if (!looksFavorite) return;
+      const rect = el.getBoundingClientRect();
+      out.push({
+        text: label.slice(0, 40),
+        selector: el.tagName.toLowerCase(),
+        className: className.slice(0, 60),
+        top: Math.round(rect.top),
+        left: Math.round(rect.left)
+      });
+    });
+    return out;
+  }
+
+  function findCandidateScope() {
+    const emptyChatFavorite = location.pathname.includes("/web/chat/index") && /暂无牛人|查看全部收藏牛人/.test(text);
+    if (emptyChatFavorite) return null;
+    const selectors = [
+      "[class*='geek-detail']",
+      "[class*='resume-detail']",
+      "[class*='geek-card']",
+      "[class*='resume']",
+      "[class*='candidate']",
+      "[class*='detail']",
+      ".boss-popup",
+      ".dialog-container",
+      "main"
+    ];
+    for (const selector of selectors) {
+      const nodes = document.querySelectorAll(selector);
+      for (const node of nodes) {
+        if (!isVisibleLoose(node)) continue;
+        const t = node.innerText || node.textContent || "";
+        if (t.length < 20) continue;
+        if (/收藏|工作经历|教育经历|个人优势|求职期望|沟通|简历|牛人/.test(t)) return node;
+      }
+    }
+    if (/工作经历|教育经历|个人优势|求职期望|简历/.test(text)) return document.body;
+    return null;
+  }
+
+  function detectBlockers() {
+    const blockers = [];
+    const securityHints = ["安全验证", "身份验证", "验证码", "拖动滑块", "滑块验证", "人机验证", "访问异常", "操作频繁"];
+    const loginHints = ["登录/注册", "扫码登录", "登录后继续", "当前登录状态已失效", "求职登录", "注册登录"];
+    const recruiterHints = ["职位管理", "推荐牛人", "牛人管理", "沟通", "意向沟通"];
+    if (securityHints.some((hint) => text.includes(hint))) blockers.push("安全验证/验证码");
+    if (loginHints.some((hint) => text.includes(hint)) && !recruiterHints.some((hint) => text.includes(hint))) {
+      blockers.push("登录失效或待登录");
+    }
+    return blockers;
+  }
+
+  function pageKind() {
+    if (location.pathname.includes("/web/chat/index")) return "沟通页";
+    if (location.pathname.includes("/web/chat/geek")) return "候选人详情页";
+    if (location.pathname.includes("/web/frame/recommend")) return "推荐牛人frame";
+    if (location.pathname.includes("/web/chat/recommend")) return "推荐牛人页";
+    return location.pathname || "未知页面";
+  }
+
+  async function probeRecommendSample() {
+    let jobId = "";
+    try {
+      const params = new URL(location.href).searchParams;
+      jobId = params.get("jobid") || params.get("jobId") || "";
+    } catch (_) {}
+    if (!jobId) return "";
+    const chunks = [];
+    for (const page of [1, 2, 3]) {
+      try {
+        const endpoint = `/wapi/zpjob/rec/geek/list?age=16,-1&activation=0&recentNotView=0&gender=0&exchangeResumeWithColleague=0&degree=0&intention=0&experience=0&salary=0&jobId=${encodeURIComponent(jobId)}&page=${page}&coverScreenMemory=0&cardType=0`;
+        const resp = await fetch(endpoint, {
+          credentials: "include",
+          headers: {
+            "Accept": "application/json, text/plain, */*",
+            "X-Requested-With": "XMLHttpRequest",
+            "Referer": location.href
+          }
+        });
+        const raw = await resp.text();
+        let data = null;
+        try { data = JSON.parse(raw); } catch (_) {}
+        const list = (((data || {}).zpData || {}).geekList) || [];
+        const names = list.slice(0, 4).map((item) => {
+          const card = item.geekCard || {};
+          return card.geekName || item.geekName || "";
+        }).filter(Boolean);
+        chunks.push(`p${page}:${list.length}${names.length ? `(${names.join("/")})` : ""}`);
+        if (!list.length) break;
+      } catch (error) {
+        chunks.push(`p${page}:异常`);
+        break;
+      }
+    }
+    return chunks.join(" ");
+  }
+
+  function elementLabel(el) {
+    return [
+      el.innerText || el.textContent || "",
+      el.getAttribute("title") || "",
+      el.getAttribute("aria-label") || ""
+    ].join(" ").replace(/\s+/g, " ").trim();
+  }
+
+  function isVisible(el) {
+    const style = getComputedStyle(el);
+    const rect = el.getBoundingClientRect();
+    return style.display !== "none"
+      && style.visibility !== "hidden"
+      && rect.width > 0
+      && rect.height > 0
+      && rect.width * rect.height < 60000;
+  }
+
+  function isVisibleLoose(el) {
+    const style = getComputedStyle(el);
+    const rect = el.getBoundingClientRect();
+    return style.display !== "none"
+      && style.visibility !== "hidden"
+      && rect.width > 0
+      && rect.height > 0;
+  }
+}

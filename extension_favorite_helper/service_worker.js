@@ -1,8 +1,10 @@
 const STATE_KEY = "favoriteHelperState";
-const EXT_VERSION = "0.6.5";
+const EXT_VERSION = "0.6.12";
+const DEFAULT_LIVE_LIMIT = 10;
 
 const LIVE_FILTER_CONFIG = {
   maxPages: 1,
+  maxDomScrolls: 8,
   maxAge: 45,
   educationKeywords: [
     "统招", "全日制", "本科", "学士", "硕士", "博士", "研究生", "MBA", "EMBA"
@@ -64,6 +66,13 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true;
   }
 
+  if (message.type === "LIVE_PROGRESS") {
+    updateLiveProgress(message.data || {}).then(sendResponse).catch((error) => {
+      sendResponse({ ok: false, error: error && error.message ? error.message : String(error) });
+    });
+    return true;
+  }
+
   if (message.type === "DIAGNOSE") {
     diagnoseActivePage().then(sendResponse).catch(async (error) => {
       const text = error && error.message ? error.message : String(error);
@@ -89,7 +98,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
 
   if (message.type === "START_LIVE") {
-    const limit = Number(message.limit || 3) || 3;
+    const limit = Number(message.limit || DEFAULT_LIVE_LIMIT) || DEFAULT_LIVE_LIMIT;
     runLiveRecommend(limit).then(sendResponse).catch(async (error) => {
       const text = error && error.message ? error.message : String(error);
       await patchState({
@@ -205,7 +214,7 @@ async function runQueue(items) {
 }
 
 async function runLiveRecommend(rawLimit) {
-  const limit = Math.max(1, Math.min(10, Number(rawLimit || 3) || 3));
+  const limit = Math.max(1, Math.min(10, Number(rawLimit || DEFAULT_LIVE_LIMIT) || DEFAULT_LIVE_LIMIT));
   stopRequested = false;
   await patchState({
     ...DEFAULT_STATE,
@@ -496,6 +505,38 @@ async function increment(delta) {
     failed: current.failed + (delta.failed || 0),
     pending: current.pending + (delta.pending || 0)
   });
+}
+
+async function updateLiveProgress(data) {
+  const current = await getState();
+  if (!current.running || current.status !== "running") {
+    return { ok: true, skipped: true };
+  }
+
+  const readCount = (key, fallback) => {
+    const value = Number(data[key]);
+    return Number.isFinite(value) ? Math.max(0, Math.floor(value)) : fallback;
+  };
+  const total = Math.max(readCount("total", current.total || DEFAULT_LIVE_LIMIT), current.total || 0);
+  const done = Math.max(readCount("done", current.done || 0), current.done || 0);
+  const success = Math.max(readCount("success", current.success || 0), current.success || 0);
+  const failed = Math.max(readCount("failed", current.failed || 0), current.failed || 0);
+  const pending = Math.max(readCount("pending", current.pending || 0), current.pending || 0);
+  const message = typeof data.message === "string" && data.message
+    ? data.message
+    : `实时处理中 ${done}/${total || DEFAULT_LIVE_LIMIT}`;
+
+  const next = await patchState({
+    total: total || current.total || DEFAULT_LIVE_LIMIT,
+    done,
+    success,
+    failed,
+    pending,
+    currentName: typeof data.currentName === "string" ? data.currentName : current.currentName,
+    message,
+    status: "running"
+  });
+  return { ok: true, done: next.done, success: next.success, failed: next.failed, pending: next.pending };
 }
 
 async function appendLog(line) {
@@ -1287,7 +1328,7 @@ async function favoriteInPage(item) {
 async function liveFavoriteInRecommendPool(options) {
   try {
   const logs = [];
-  const limit = Math.max(1, Math.min(10, Number((options || {}).limit || 3) || 3));
+  const limit = Math.max(1, Math.min(10, Number((options || {}).limit || 10) || 10));
   const filterConfig = ((options || {}).filterConfig) || {};
   const maxPages = Math.max(1, Math.min(10, Number(filterConfig.maxPages || 6) || 6));
   const baseResult = () => ({
@@ -1297,6 +1338,22 @@ async function liveFavoriteInRecommendPool(options) {
     scanned: 0,
     eligible: 0
   });
+  function emitLiveProgress(payload) {
+    try {
+      if (typeof chrome === "undefined" || !chrome.runtime || !chrome.runtime.sendMessage) return;
+      chrome.runtime.sendMessage({
+        type: "LIVE_PROGRESS",
+        data: {
+          total: limit,
+          ...payload
+        }
+      }, () => {
+        try {
+          void chrome.runtime.lastError;
+        } catch (_) {}
+      });
+    } catch (_) {}
+  }
   const blockers = detectBlockers();
   if (!location.href.includes("zhipin.com")) {
     return { ...baseResult(), ok: false, reason: `不是 BOSS 页面: ${location.href}`, logs };
@@ -1316,80 +1373,122 @@ async function liveFavoriteInRecommendPool(options) {
   const jobId = currentRecommendJobId();
 
   logs.push(`实时模式 jobId=${jobId || "未发现"} mode=DOM`);
-  const candidates = collectDomRecommendCandidates(filterConfig, logs);
-  const eligible = candidates.filter((item) => item.result && item.result.eligible);
-  logs.push(`DOM实时筛选: 扫描 ${candidates.length} 张候选卡片，符合 ${eligible.length} 人`);
-  if (!eligible.length) {
-    const samples = candidates.slice(0, 5).map((item) => `${item.name}:${item.result ? item.result.reason : "无结果"}`).join(" / ");
-    return {
-      ok: false,
-      success: 0,
-      failed: 0,
-      pending: 0,
-      done: 0,
-      liveMode: true,
-      scanned: candidates.length,
-      eligible: eligible.length,
-      url: location.href,
-      isRecommendFrame: location.pathname.includes("/web/frame/recommend"),
-      reason: "当前推荐池没有符合筛选条件的候选人",
-      logs: samples ? [...logs, `样本: ${samples}`] : logs
-    };
-  }
-
-  let success = 0;
-  let failed = 0;
-  let pending = 0;
-  let done = 0;
-  const selected = eligible.slice(0, limit);
-  for (const candidate of selected) {
-    if (detectBlockers().length) {
-      return {
-        ok: success > 0,
-        blocked: true,
-        reason: `页面需要人工处理: ${detectBlockers().join(", ")}`,
-        logs,
-        success,
-        failed,
-        pending,
-        done
-      };
-    }
-
-    logs.push(`${candidate.name}: 符合 - ${candidate.result.summary}`);
-    const fav = await favoriteDomCandidate(candidate);
-    done += 1;
-    if (fav.blocked) {
-      logs.push(`${candidate.name}: 暂停 - ${fav.reason}`);
-      return { ok: success > 0, blocked: true, reason: fav.reason, logs, success, failed, pending, done };
-    }
-    if (fav.ok) {
-      success += 1;
-      logs.push(`${candidate.name}: 收藏成功 - ${fav.detail || fav.method || ""}`);
-    } else if (fav.pendingVerify) {
-      pending += 1;
-      logs.push(`${candidate.name}: 待核验 - ${fav.reason || ""}`);
-    } else {
-      failed += 1;
-      logs.push(`${candidate.name}: 收藏失败 - ${fav.reason || "未知"}`);
-      if (fav.detail) logs.push(`${candidate.name}: ${fav.detail}`);
-    }
-    await sleep(2600 + Math.floor(Math.random() * 1800));
-  }
+  const runResult = await scanAndFavoriteVisibleCandidates(filterConfig, logs);
 
   return {
-    ok: success > 0,
-    success,
-    failed,
-    pending,
-    done,
+    ok: runResult.success > 0,
+    blocked: !!runResult.blocked,
+    reason: runResult.reason || "",
+    success: runResult.success,
+    failed: runResult.failed,
+    pending: runResult.pending,
+    done: runResult.done,
     liveMode: true,
-    scanned: candidates.length,
-    eligible: eligible.length,
+    scanned: runResult.scanned,
+    eligible: runResult.eligible,
     url: location.href,
     isRecommendFrame: location.pathname.includes("/web/frame/recommend"),
     logs
   };
+
+  async function scanAndFavoriteVisibleCandidates(cfg, logsOut) {
+    let success = 0;
+    let failed = 0;
+    let pending = 0;
+    let done = 0;
+    let scanned = 0;
+    let eligible = 0;
+    let stagnant = 0;
+    const processed = new Set();
+    const maxScrolls = Math.max(0, Math.min(12, Number(cfg.maxDomScrolls || 5) || 5));
+    const maxAttempts = Math.max(limit, Math.min(24, limit + 8));
+    const pushProgress = (message, currentName = "") => {
+      emitLiveProgress({ done, success, failed, pending, currentName, message });
+    };
+
+    const clearedAtStart = await tryCloseDetailPanel();
+    if (!clearedAtStart) {
+      pushProgress("实时暂停：请先关闭残留详情弹窗");
+      return {
+        blocked: true,
+        reason: "残留详情弹窗/iframe 无法自动关闭，请手动关闭后重试",
+        logs,
+        success,
+        failed,
+        pending,
+        done,
+        scanned,
+        eligible
+      };
+    }
+    scrollRecommendListToTop();
+    await sleep(450);
+    pushProgress(`实时处理中 ${done}/${limit}`);
+
+    for (let round = 0; success < limit && done < maxAttempts && round <= maxScrolls; round += 1) {
+      const candidates = collectDomRecommendCandidates(cfg, logsOut);
+      scanned += candidates.length;
+      const eligibleNow = candidates.filter((item) => item.result && item.result.eligible);
+      eligible += eligibleNow.length;
+      logsOut.push(`DOM实时轮次 ${round + 1}/${maxScrolls + 1}: 扫描 ${candidates.length} 张，可见符合 ${eligibleNow.length} 人，已处理 ${done} 人，成功 ${success}/${limit}`);
+      pushProgress(`实时轮次 ${round + 1}/${maxScrolls + 1}：已处理 ${done} 人，成功 ${success}/${limit}`);
+
+      let processedThisRound = 0;
+      for (const candidate of eligibleNow) {
+        if (success >= limit || done >= maxAttempts) break;
+        const key = candidateDedupeKey(candidate);
+        if (processed.has(key)) continue;
+        processed.add(key);
+
+        if (detectBlockers().length) {
+          pushProgress(`实时暂停：页面需要人工处理`, candidate.name);
+          return { blocked: true, reason: `页面需要人工处理: ${detectBlockers().join(", ")}`, logs, success, failed, pending, done, scanned, eligible };
+        }
+
+        pushProgress(`正在处理 ${candidate.name}（第 ${done + 1} 次尝试，成功 ${success}/${limit}）`, candidate.name);
+        logsOut.push(`${candidate.name}: 符合 - ${candidate.result.summary}`);
+        const fav = await favoriteDomCandidate(candidate);
+        done += 1;
+        processedThisRound += 1;
+        if (fav.blocked) {
+          logsOut.push(`${candidate.name}: 暂停 - ${fav.reason}`);
+          pushProgress(`实时暂停：${candidate.name}`, candidate.name);
+          return { blocked: true, reason: fav.reason, logs, success, failed, pending, done, scanned, eligible };
+        }
+        if (fav.ok) {
+          success += 1;
+          logsOut.push(`${candidate.name}: 收藏成功 - ${fav.detail || fav.method || ""}`);
+        } else if (fav.pendingVerify) {
+          pending += 1;
+          logsOut.push(`${candidate.name}: 待核验 - ${fav.reason || ""}`);
+        } else {
+          failed += 1;
+          logsOut.push(`${candidate.name}: 收藏失败 - ${fav.reason || "未知"}`);
+          if (fav.detail) logsOut.push(`${candidate.name}: ${fav.detail}`);
+        }
+        pushProgress(`已处理 ${done} 人：成功 ${success}/${limit}，失败 ${failed}，待核验 ${pending}`, candidate.name);
+        if (success >= limit || done >= maxAttempts) break;
+        await sleep(2600 + Math.floor(Math.random() * 1800));
+      }
+
+      if (success >= limit || done >= maxAttempts) break;
+      if (processedThisRound === 0) {
+        stagnant += 1;
+      } else {
+        stagnant = 0;
+      }
+      if (round >= maxScrolls || stagnant >= 2) break;
+      pushProgress(`继续扫描推荐列表：已处理 ${done} 人，成功 ${success}/${limit}`);
+      scrollRecommendList();
+      await sleep(850 + Math.floor(Math.random() * 450));
+    }
+
+    if (success < limit && done >= maxAttempts) {
+      logsOut.push(`实时模式达到最大尝试上限：已处理 ${done} 人，成功 ${success}/${limit}`);
+    }
+    pushProgress(`实时处理完成：已处理 ${done} 人，成功 ${success}/${limit}`);
+    return { success, failed, pending, done, scanned, eligible };
+  }
 
   function collectDomRecommendCandidates(cfg, logsOut) {
     const out = [];
@@ -1401,6 +1500,7 @@ async function liveFavoriteInRecommendPool(options) {
     for (const button of buttons) {
       const card = findCandidateCardForButton(button);
       if (!card || seenCards.has(card)) continue;
+      if (isInsideOpenedDetailOverlay(card)) continue;
       if (!isInCurrentViewport(card)) continue;
       seenCards.add(card);
       const text = normalizeText(card.innerText || card.textContent || "");
@@ -1425,6 +1525,7 @@ async function liveFavoriteInRecommendPool(options) {
       logsOut.push(`DOM文本候选卡片: ${cards.length} 张`);
       for (const card of cards) {
         if (seenCards.has(card)) continue;
+        if (isInsideOpenedDetailOverlay(card)) continue;
         if (!isInCurrentViewport(card)) continue;
         seenCards.add(card);
         const text = normalizeText(card.innerText || card.textContent || "");
@@ -1512,6 +1613,7 @@ async function liveFavoriteInRecommendPool(options) {
     const out = [];
     for (const el of roots) {
       if (isNavigationOrFilterElement(el)) continue;
+      if (isInsideOpenedDetailOverlay(el)) continue;
       const rect = el.getBoundingClientRect();
       const text = normalizeText(el.innerText || el.textContent || "");
       if (!isInCurrentViewport(el)) continue;
@@ -1525,6 +1627,14 @@ async function liveFavoriteInRecommendPool(options) {
   }
 
   async function favoriteDomCandidate(candidate) {
+    const cleared = await tryCloseDetailPanel();
+    if (!cleared) {
+      return {
+        ok: false,
+        blocked: true,
+        reason: "残留详情弹窗/iframe 无法自动关闭，请手动关闭后重试"
+      };
+    }
     const card = candidate.card;
     if (!card || !document.contains(card)) {
       return { ok: false, reason: "候选卡片已从页面移除", detail: candidate.detail || "" };
@@ -1544,7 +1654,7 @@ async function liveFavoriteInRecommendPool(options) {
       ? candidate.button
       : await findFavoriteButtonInCardLive(card);
     if (!button) {
-      const detailResult = await favoriteFromCandidateDetail(card);
+      const detailResult = await favoriteFromCandidateDetail(card, candidate);
       if (detailResult.blocked || detailResult.ok || detailResult.pendingVerify) {
         return {
           ...detailResult,
@@ -1575,7 +1685,8 @@ async function liveFavoriteInRecommendPool(options) {
     };
   }
 
-  async function favoriteFromCandidateDetail(card) {
+  async function favoriteFromCandidateDetail(card, candidate) {
+    await tryCloseDetailPanel();
     const opener = findDetailOpenTarget(card);
     if (!opener) {
       return {
@@ -1587,7 +1698,14 @@ async function liveFavoriteInRecommendPool(options) {
 
     const beforeUrl = location.href;
     const openerInfo = describeElement(opener);
-    clickElement(opener);
+    const openClick = await clickCandidateCardBody(card, opener, candidate);
+    if (!openClick.ok) {
+      return {
+        ok: false,
+        reason: "未能安全点击候选人卡片打开详情",
+        detail: `详情打开目标: ${openerInfo}; ${openClick.reason || ""}`
+      };
+    }
 
     const deadline = Date.now() + 5200;
     let lastDetail = "";
@@ -1630,6 +1748,16 @@ async function liveFavoriteInRecommendPool(options) {
 
       const scope = findOpenedDetailScope(card, beforeUrl);
       if (scope) {
+        const verify = verifyDetailScopeForCandidate(scope, candidate);
+        if (!verify.ok) {
+          lastDetail = `详情范围未确认属于当前候选人: ${verify.reason}; ${describeElement(scope)}`;
+          const closedWrongDetail = await tryCloseDetailPanel(scope);
+          return {
+            ok: false,
+            reason: "打开了非当前候选人的详情，已关闭并跳过",
+            detail: `详情打开目标: ${openerInfo}; ${lastDetail}; 错误详情关闭=${closedWrongDetail ? "是" : "否"}`
+          };
+        }
         const already = findConfirmElementIn(scope);
         if (already) {
           await tryCloseDetailPanel(scope);
@@ -1712,6 +1840,43 @@ async function liveFavoriteInRecommendPool(options) {
     return candidates[0] || null;
   }
 
+  async function clickCandidateCardBody(card, preferred, candidate) {
+    card.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    await sleep(320);
+    const target = preferred && document.contains(preferred) ? preferred : card;
+    const cardRect = card.getBoundingClientRect();
+    const targetRect = target.getBoundingClientRect();
+    if (cardRect.width <= 0 || cardRect.height <= 0 || targetRect.width <= 0 || targetRect.height <= 0) {
+      return { ok: false, reason: "卡片或打开目标不可见" };
+    }
+    const expectedName = normalizeText(candidate && candidate.name ? candidate.name : "");
+    const currentCardText = normalizeText(card.innerText || card.textContent || "");
+    if (expectedName && !currentCardText.includes(expectedName)) {
+      return {
+        ok: false,
+        reason: `滚动后卡片已被虚拟列表复用，当前卡片不含姓名 ${expectedName}`
+      };
+    }
+    const cx = Math.min(
+      Math.max(targetRect.left + targetRect.width / 2, cardRect.left + 120),
+      cardRect.left + Math.max(180, cardRect.width * 0.35)
+    );
+    const cy = Math.min(
+      Math.max(targetRect.top + targetRect.height / 2, cardRect.top + 28),
+      cardRect.top + Math.max(42, cardRect.height * 0.45)
+    );
+    const topElement = document.elementFromPoint(cx, cy);
+    if (topElement && !card.contains(topElement) && topElement !== card) {
+      return { ok: false, reason: `点击点被其他元素遮挡: ${describeElement(topElement)}` };
+    }
+    const opts = { bubbles: true, cancelable: true, view: window, button: 0, clientX: cx, clientY: cy };
+    ["mouseover", "mousemove", "mousedown", "mouseup", "click"].forEach((type) => {
+      target.dispatchEvent(new MouseEvent(type, opts));
+      if (target !== card) card.dispatchEvent(new MouseEvent(type, opts));
+    });
+    return { ok: true, reason: `点击坐标 ${Math.round(cx)},${Math.round(cy)}` };
+  }
+
   function isCardActionElement(el) {
     return !!(el && el.closest && el.closest([
       "[class*='operate']",
@@ -1722,6 +1887,25 @@ async function liveFavoriteInRecommendPool(options) {
       "[class*='niurenfenxi']",
       "button"
     ].join(",")));
+  }
+
+  function isInsideOpenedDetailOverlay(el) {
+    if (!el || !el.closest) return false;
+    const overlay = el.closest([
+      ".boss-popup",
+      ".dialog-container",
+      "[class*='drawer']",
+      "[class*='popup']",
+      "[class*='modal']",
+      "[class*='dialog']",
+      "[class*='geek-detail']",
+      "[class*='resume-detail']",
+      "[class*='detail-panel']"
+    ].join(","));
+    if (!overlay) return false;
+    if (!isVisibleLoose(overlay)) return false;
+    const text = normalizeText(overlay.innerText || overlay.textContent || "");
+    return /其他相似经历的牛人|工作经历|教育经历|个人优势|求职期望|简历|转发|举报|不合适|收藏/.test(text);
   }
 
   function findOpenedDetailScope(card, beforeUrl) {
@@ -1762,6 +1946,75 @@ async function liveFavoriteInRecommendPool(options) {
       }
     }
     return best;
+  }
+
+  function verifyDetailScopeForCandidate(scope, candidate) {
+    const scopeText = normalizeText(scope ? scope.innerText || scope.textContent || "" : "");
+    const name = normalizeText(candidate && candidate.name ? candidate.name : "");
+    if (/其他(?:相似经历|名校毕业|高匹配|推荐)?的牛人/.test(scopeText.slice(0, 120))) {
+      return { ok: false, reason: `详情为推荐/相似牛人弹窗; text="${scopeText.slice(0, 80)}"` };
+    }
+    if (name && scopeText.includes(name)) {
+      return { ok: true, reason: `详情含姓名 ${name}` };
+    }
+
+    const cardText = normalizeText(candidate && candidate.text ? candidate.text : "");
+    const markers = [];
+    const age = cardText.match(/\d{1,2}\s*岁/);
+    if (age) markers.push(age[0].replace(/\s+/g, ""));
+    const degree = cardText.match(/本科|硕士|博士|研究生|大专/);
+    if (degree) markers.push(degree[0]);
+    const active = cardText.match(/刚刚活跃|今日活跃|3日内活跃|本周活跃|月内活跃|最近关注/);
+    if (active) markers.push(active[0]);
+
+    const strongMarkers = markers.filter((marker) => marker && scopeText.includes(marker));
+    if (!name && strongMarkers.length >= 2) {
+      return { ok: true, reason: `详情命中身份片段 ${strongMarkers.join("/")}` };
+    }
+
+    const contentMarkers = extractDetailIdentityMarkers(cardText);
+    const matchedContent = contentMarkers.filter((marker) => scopeText.includes(marker));
+    const hasDetailActionHeader = /收藏.*转发.*举报.*不合适|收藏.*经历概览/.test(scopeText.slice(0, 160));
+    const longMatches = matchedContent.filter((marker) => marker.length >= 5);
+    if (hasDetailActionHeader && (matchedContent.length >= 3 || longMatches.length >= 2)) {
+      return {
+        ok: true,
+        reason: `详情命中经历片段 ${matchedContent.slice(0, 5).join("/")}`
+      };
+    }
+
+    const sample = scopeText.slice(0, 80);
+    return {
+      ok: false,
+      reason: `详情未出现当前姓名${name ? ` ${name}` : ""}; 身份片段 ${strongMarkers.length}/${markers.length}; 经历片段 ${matchedContent.length}/${contentMarkers.length}; text="${sample}"`
+    };
+  }
+
+  function extractDetailIdentityMarkers(text) {
+    const normalized = normalizeText(text);
+    const markers = [];
+    const stop = /^(面议|期望|优势|工作经历|教育经历|经历概览|刚刚活跃|今日活跃|最近关注|在职|离职|本科|硕士|博士|大专|英语|教师|老师|助教|销售|客服|采购|运营)$/;
+    const add = (value) => {
+      value = normalizeText(value).replace(/[，。；;、,]/g, "").trim();
+      if (!value || value.length < 3 || value.length > 28) return;
+      if (stop.test(value)) return;
+      if (/^\d{1,2}岁$/.test(value)) return;
+      if (!markers.includes(value)) markers.push(value);
+    };
+
+    (normalized.match(/(?:19|20)\d{2}(?:\.\d{2})?/g) || []).forEach(add);
+    const tokenRe = /[\u4e00-\u9fa5A-Za-z0-9.·（）()/-]{3,28}/g;
+    const tokens = normalized.match(tokenRe) || [];
+    for (const token of tokens) {
+      if (/(公司|大学|学院|学校|机构|中心|平台|教育|科技|电子|咨询|服务|管理|贸易|翻译|设计|研究院|集团|银行|酒店|工作室|有限公司)/.test(token)) {
+        add(token);
+        continue;
+      }
+      if (/(英语翻译|英语教师|助教|销售专员|客服专员|采购|店长|运营|人力资源|专员|主管|经理|规划设计|政策研究|市场|公关|广告)/.test(token)) {
+        add(token);
+      }
+    }
+    return markers.slice(0, 24);
   }
 
   function findFavoriteButtonInDetailScope(scope) {
@@ -1825,30 +2078,82 @@ async function liveFavoriteInRecommendPool(options) {
       if (detectBlockers().length) {
         return { ok: false, blocked: true, reason: `页面需要人工处理: ${detectBlockers().join(", ")}` };
       }
-      if ((scope && findConfirmElementIn(scope)) || findConfirmElementIn(document.body)) return { ok: true };
+      if (scope) {
+        const confirm = findConfirmElementIn(scope);
+        if (confirm) return { ok: true, detail: describeElement(confirm) };
+      }
       await sleep(250);
     }
     return { ok: false, reason: "点击详情收藏后未看到确认态" };
   }
 
   async function tryCloseDetailPanel(scope) {
-    const roots = scope ? [scope, document.body] : [document.body];
+    const overlays = findOpenedDetailOverlays();
+    const roots = scope ? [scope, document.body, ...overlays] : [document.body, ...overlays];
     const nodes = [];
     for (const root of roots) {
       if (!root) continue;
-      root.querySelectorAll("button,a,span,i,svg,[role='button'],[title],[aria-label]").forEach((el) => nodes.push(el));
+      root.querySelectorAll("button,a,span,div,i,svg,[role='button'],[title],[aria-label],[class*='close'],[class*='Close']").forEach((el) => nodes.push(el));
     }
-    const close = nodes.find((el) => {
-      if (!isVisibleLoose(el)) return false;
-      const label = elementLabel(el);
-      const cls = classText(el);
-      return /^(关闭|×|x)$/i.test(label)
-        || /关闭|close/i.test(`${label} ${cls} ${el.getAttribute("title") || ""} ${el.getAttribute("aria-label") || ""}`);
-    });
+    const close = nodes
+      .filter((el) => {
+        if (!isVisibleLoose(el)) return false;
+        const label = elementLabel(el);
+        const cls = classText(el);
+        const meta = `${label} ${cls} ${el.getAttribute("title") || ""} ${el.getAttribute("aria-label") || ""}`;
+        if (/打招呼|沟通|收藏|举报|转发|不合适|查看|分析器|进度/.test(meta)) return false;
+        if (/^(关闭|×|x)$/i.test(label)) return true;
+        return /关闭|close|dialog-close|popup-close|icon-close|btn-close/i.test(meta);
+      })
+      .sort((a, b) => {
+        const ar = a.getBoundingClientRect();
+        const br = b.getBoundingClientRect();
+        return (br.top - ar.top) || (br.left - ar.left);
+      })[0];
     if (close) {
       clickElement(close);
+      await sleep(450);
+    } else {
+      pressEscape();
+      await sleep(300);
+    }
+    if (findOpenedDetailOverlays().length) {
+      pressEscape();
       await sleep(350);
     }
+    return findOpenedDetailOverlays().length === 0;
+  }
+
+  function findOpenedDetailOverlays() {
+    const selectors = [
+      ".boss-popup",
+      ".dialog-container",
+      "[class*='drawer']",
+      "[class*='popup']",
+      "[class*='modal']",
+      "[class*='dialog']",
+      "[class*='geek-detail']",
+      "[class*='resume-detail']",
+      "[class*='detail-panel']"
+    ].join(",");
+    return Array.from(document.querySelectorAll(selectors)).filter((el) => {
+      if (!isVisibleLoose(el)) return false;
+      const rect = el.getBoundingClientRect();
+      const text = normalizeText(el.innerText || el.textContent || "");
+      if (rect.width < 180 || rect.height < 120) return false;
+      return /其他相似经历的牛人|工作经历|教育经历|个人优势|求职期望|简历|转发|举报|不合适|收藏/.test(text)
+        || el.querySelector("iframe");
+    });
+  }
+
+  function pressEscape() {
+    const opts = { bubbles: true, cancelable: true, key: "Escape", code: "Escape", keyCode: 27, which: 27 };
+    [document, document.body, window].filter(Boolean).forEach((target) => {
+      try {
+        target.dispatchEvent(new KeyboardEvent("keydown", opts));
+        target.dispatchEvent(new KeyboardEvent("keyup", opts));
+      } catch (_) {}
+    });
   }
 
   function describeOpenedDetailCandidates(card, beforeUrl) {
@@ -2116,16 +2421,35 @@ async function liveFavoriteInRecommendPool(options) {
   }
 
   function dedupeDomCandidates(items) {
-    const seen = new Set();
-    const out = [];
+    const byKey = new Map();
     for (const item of items) {
       const rect = item.card.getBoundingClientRect();
-      const key = `${item.name}|${Math.round(rect.top / 20)}|${item.text.slice(0, 80)}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      out.push(item);
+      const key = candidateDedupeKey(item);
+      const prev = byKey.get(key);
+      if (!prev) {
+        byKey.set(key, item);
+        continue;
+      }
+      const prevRect = prev.card.getBoundingClientRect();
+      if ((rect.width * rect.height) > (prevRect.width * prevRect.height)) {
+        byKey.set(key, item);
+      }
     }
-    return out;
+    return Array.from(byKey.values()).sort((a, b) => {
+      const ar = a.card.getBoundingClientRect();
+      const br = b.card.getBoundingClientRect();
+      return ar.top - br.top || ar.left - br.left;
+    });
+  }
+
+  function candidateDedupeKey(item) {
+    const text = normalizeText(item.text || "");
+    const name = normalizeText(item.name || extractCandidateName(text) || "");
+    const age = (text.match(/\d{1,2}\s*岁/) || [""])[0].replace(/\s+/g, "");
+    const degree = (text.match(/本科|硕士|博士|研究生|大专/) || [""])[0];
+    const expect = (text.match(/期望\s*([^\s]{2,24})/) || ["", ""])[1];
+    const advantage = text.replace(/\s+/g, "").slice(0, 120);
+    return `${name}|${age}|${degree}|${expect}|${advantage}`;
   }
 
   function isInCurrentViewport(el) {
@@ -2134,8 +2458,8 @@ async function liveFavoriteInRecommendPool(options) {
     const viewportW = window.innerWidth || document.documentElement.clientWidth || 0;
     return rect.width > 0
       && rect.height > 0
-      && rect.bottom > 80
-      && rect.top < viewportH - 20
+      && rect.top >= 40
+      && rect.bottom <= viewportH - 40
       && rect.right > 120
       && rect.left < viewportW - 20;
   }

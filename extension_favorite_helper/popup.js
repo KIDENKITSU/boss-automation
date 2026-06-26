@@ -6,6 +6,7 @@ let runtimeVersion = "";
 let versionMismatch = false;
 let warnedVersionMismatch = false;
 let payloadAgeWarning = "";
+const LIVE_LIMIT = 10;
 
 const els = {
   fileInput: document.getElementById("fileInput"),
@@ -91,11 +92,11 @@ async function startLiveRun() {
   els.startBtn.disabled = true;
   els.liveBtn.disabled = true;
   els.stopBtn.disabled = false;
-  els.count.textContent = "3";
+  els.count.textContent = String(LIVE_LIMIT);
   els.done.textContent = "0";
   els.pending.textContent = "0";
   setStatus("running", "实时筛选中");
-  await chrome.runtime.sendMessage({ type: "START_LIVE", limit: 3 });
+  await chrome.runtime.sendMessage({ type: "START_LIVE", limit: LIVE_LIMIT });
   await refreshState();
 }
 
