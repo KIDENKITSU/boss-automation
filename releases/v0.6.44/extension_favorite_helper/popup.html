@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>BOSS Favorite Helper</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <main>
+    <header>
+      <h1>收藏助手</h1>
+      <div class="headRight">
+        <small id="version">v?</small>
+        <span id="status" class="status">等待导入</span>
+      </div>
+    </header>
+
+    <label class="file">
+      <span>候选人 JSON</span>
+      <input id="fileInput" type="file" accept="application/json,.json">
+    </label>
+
+    <section class="meta">
+      <div class="targetBox">
+        <input id="liveLimitInput" type="number" min="1" max="100" step="1" value="10">
+        <span>目标人数</span>
+      </div>
+      <div><b id="done">0</b><span>已检查</span></div>
+      <div><b id="success">0</b><span>本次成功</span></div>
+    </section>
+
+    <ol id="candidateList"></ol>
+
+    <div class="actions">
+      <button id="startBtn" disabled>开始收藏</button>
+      <button id="liveBtn">实时打招呼</button>
+      <button id="greetBtn">开始打招呼</button>
+      <button id="diagnoseBtn">诊断当前页</button>
+      <button id="stopBtn" disabled>停止</button>
+    </div>
+
+    <div class="logHead">
+      <span>运行日志</span>
+      <label><input id="followLog" type="checkbox" checked> 跟随最新</label>
+    </div>
+    <pre id="log"></pre>
+  </main>
+  <script src="popup.js"></script>
+</body>
+</html>

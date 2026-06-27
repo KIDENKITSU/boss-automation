@@ -1,5 +1,5 @@
 const STATE_KEY = "favoriteHelperState";
-const EXT_VERSION = "0.6.43";
+const EXT_VERSION = "0.6.44";
 const STOP_KEY = "favoriteHelperStopRequested";
 const DEFAULT_LIVE_LIMIT = 10;
 const MAX_LIVE_LIMIT = 100;
@@ -15,7 +15,8 @@ const GREET_CONFIG = {
 const LIVE_FILTER_CONFIG = {
   maxPages: 1,
   maxDomScrolls: 1000,
-  maxAge: 45,
+  minAge: 21,
+  maxAge: 43,
   educationKeywords: [
     "统招", "全日制", "本科", "学士", "硕士", "博士", "研究生", "MBA", "EMBA"
   ],
@@ -3139,7 +3140,9 @@ async function liveFavoriteInRecommendPool(options) {
       [/学历关键词未命中/, "学历未命中"],
       [/未找到英语能力关键词/, "英语未命中"],
       [/分数 .*低于阈值/, "英语分数低"],
-      [/年龄 .* >/, "年龄超限"]
+      [/年龄 .* </, "年龄低于下限"],
+      [/年龄 .* >/, "年龄超限"],
+      [/未找到年龄信息|年龄无法解析/, "年龄无法确认"]
     ];
     const found = buckets.find(([pattern]) => pattern.test(text));
     const key = found ? found[1] : text.slice(0, 28);
@@ -5097,14 +5100,15 @@ async function liveFavoriteInRecommendPool(options) {
   }
 
   function checkAge(text, cfg) {
-    const maxAge = Number(cfg.maxAge || 45);
+    const minAge = Number(cfg.minAge || 21);
+    const maxAge = Number(cfg.maxAge || 43);
     const match = String(text).match(/(\d{1,2})\s*岁/);
-    if (!match) return { ok: true, reason: "未找到年龄信息" };
+    if (!match) return { ok: false, reason: `未找到年龄信息，无法确认 ${minAge}-${maxAge} 岁` };
     const age = Number(match[1]);
-    if (!Number.isFinite(age) || age < 16 || age > 70) return { ok: true, reason: "年龄无法解析" };
-    return age <= maxAge
-      ? { ok: true, reason: `年龄 ${age} <= ${maxAge}` }
-      : { ok: false, reason: `年龄 ${age} > ${maxAge}` };
+    if (!Number.isFinite(age) || age < 16 || age > 70) return { ok: false, reason: "年龄无法解析" };
+    if (age < minAge) return { ok: false, reason: `年龄 ${age} < ${minAge}` };
+    if (age > maxAge) return { ok: false, reason: `年龄 ${age} > ${maxAge}` };
+    return { ok: true, reason: `年龄 ${age} 在 ${minAge}-${maxAge}` };
   }
 
   function extractScore(text, exam) {
