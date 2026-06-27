@@ -19,6 +19,7 @@ const els = {
   candidateList: document.getElementById("candidateList"),
   startBtn: document.getElementById("startBtn"),
   liveBtn: document.getElementById("liveBtn"),
+  greetBtn: document.getElementById("greetBtn"),
   diagnoseBtn: document.getElementById("diagnoseBtn"),
   stopBtn: document.getElementById("stopBtn"),
   followLog: document.getElementById("followLog"),
@@ -28,6 +29,7 @@ const els = {
 els.fileInput.addEventListener("change", handleFile);
 els.startBtn.addEventListener("click", startRun);
 els.liveBtn.addEventListener("click", startLiveRun);
+els.greetBtn.addEventListener("click", startGreetRun);
 els.diagnoseBtn.addEventListener("click", diagnosePage);
 els.stopBtn.addEventListener("click", stopRun);
 els.followLog.addEventListener("change", () => {
@@ -101,6 +103,24 @@ async function startLiveRun() {
   await refreshState();
 }
 
+async function startGreetRun() {
+  if (versionMismatch) {
+    appendLocalLog(`扩展版本不一致：弹窗 v${manifestVersion}，后台 v${runtimeVersion || "未知"}；请在扩展管理页重新加载`);
+    setStatus("blocked", "请重新加载扩展");
+    return;
+  }
+  els.startBtn.disabled = true;
+  els.liveBtn.disabled = true;
+  els.greetBtn.disabled = true;
+  els.stopBtn.disabled = false;
+  const greetLimit = readLiveLimit();
+  els.done.textContent = "0";
+  els.success.textContent = "0";
+  setStatus("running", "打招呼测试中");
+  await chrome.runtime.sendMessage({ type: "START_GREET", limit: greetLimit });
+  await refreshState();
+}
+
 async function stopRun() {
   els.stopBtn.disabled = true;
   setStatus("stopping", "正在停止");
@@ -153,6 +173,7 @@ function renderState(state) {
   els.stopBtn.disabled = !running;
   els.startBtn.disabled = running || candidates.length === 0 || versionMismatch;
   els.liveBtn.disabled = running || versionMismatch;
+  els.greetBtn.disabled = running || versionMismatch;
   els.liveLimitInput.disabled = running;
   els.diagnoseBtn.disabled = running;
   els.log.textContent = (state.logs || []).join("\n");

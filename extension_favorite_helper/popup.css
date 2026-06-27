@@ -194,6 +194,11 @@ button:disabled {
   background: #059669;
 }
 
+#greetBtn {
+  border-color: #7c3aed;
+  background: #8b5cf6;
+}
+
 .logHead {
   display: flex;
   align-items: center;
