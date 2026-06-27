@@ -1,5 +1,5 @@
 const STATE_KEY = "favoriteHelperState";
-const EXT_VERSION = "0.6.30";
+const EXT_VERSION = "0.6.43";
 const STOP_KEY = "favoriteHelperStopRequested";
 const DEFAULT_LIVE_LIMIT = 10;
 const MAX_LIVE_LIMIT = 100;
@@ -249,11 +249,11 @@ async function runLiveRecommend(rawLimit) {
     ...DEFAULT_STATE,
     running: true,
     status: "running",
-    message: "实时筛选中",
+    message: "实时打招呼中",
     total: limit,
     logs: []
   });
-  await appendLog(`开始实时筛选并收藏 ${limit} 个候选人`);
+  await appendLog(`开始实时筛选并打招呼 ${limit} 个候选人`);
   await appendLog(`扩展版本 ${EXT_VERSION}`);
 
   const tab = await getActiveBossTab();
@@ -312,9 +312,7 @@ async function runLiveRecommend(rawLimit) {
     }
 
     await appendLog(`实时选中frame: ${shortUrl(value.url || "") || "未知"}; 扫描 ${value.scanned || 0}; 符合 ${value.eligible || 0}; 批次 ${batch}`);
-    for (const line of value.logs || []) {
-      await appendLog(line);
-    }
+    await appendLogs(value.logs || []);
 
     if (value.blocked) {
       await blockRun(value.reason || "页面需要人工处理");
@@ -339,7 +337,7 @@ async function runLiveRecommend(rawLimit) {
       success: aggregate.success,
       failed: aggregate.failed,
       pending: aggregate.pending,
-      message: `实时处理中：成功 ${aggregate.success}/${limit}`,
+      message: `实时打招呼中：成功 ${aggregate.success}/${limit}`,
       currentName: ""
     });
 
@@ -359,7 +357,7 @@ async function runLiveRecommend(rawLimit) {
 
     refreshes += 1;
     await appendLog(`当前岗位推荐列表到底但未满目标，刷新页面获取更多牛人 (${refreshes}/${MAX_LIVE_REFRESHES})`);
-    await patchState({ message: `刷新推荐页补扫：成功 ${aggregate.success}/${limit}` });
+    await patchState({ message: `刷新推荐页补扫：打招呼成功 ${aggregate.success}/${limit}` });
     try {
       await reloadTabAndWait(tab.id, 30000);
       if (stopRequested) {
@@ -382,14 +380,14 @@ async function runLiveRecommend(rawLimit) {
     running: false,
     status: success > 0 ? "done" : "blocked",
     blocked: success === 0,
-    message: `实时完成：成功 ${success}，待核验 ${pending}，失败 ${failed}`,
+    message: `实时打招呼完成：成功 ${success}，待核验 ${pending}，失败 ${failed}`,
     done,
     success,
     failed,
     pending,
     currentName: ""
   });
-  await appendLog("实时队列完成");
+  await appendLog("实时打招呼队列完成");
   return { ok: success > 0, ...(lastValue || {}), ...aggregate };
 }
 
@@ -437,9 +435,7 @@ async function runGreetFavorites(rawLimit) {
   }
 
   await appendLog(`打招呼选中frame: ${shortUrl(value.url || "") || "未知"}; 扫描 ${value.scanned || 0}; 成功 ${value.success || 0}`);
-  for (const line of value.logs || []) {
-    await appendLog(line);
-  }
+  await appendLogs(value.logs || []);
 
   if (value.blocked) {
     await blockRun(value.reason || "页面需要人工处理");
@@ -1043,6 +1039,20 @@ async function appendLog(line) {
   await patchState({ logs });
 }
 
+async function appendLogs(lines) {
+  const clean = Array.isArray(lines)
+    ? lines.map((line) => String(line || "").trim()).filter(Boolean)
+    : [];
+  if (!clean.length) return;
+  const current = await getState();
+  const now = new Date().toLocaleTimeString();
+  const logs = [
+    ...(current.logs || []),
+    ...clean.map((line) => `${now} ${line}`)
+  ].slice(-100);
+  await patchState({ logs });
+}
+
 async function blockRun(message) {
   await appendLog(`暂停: ${message}`);
   await patchState({
@@ -1085,6 +1095,8 @@ async function greetFavoritedCandidates(options) {
   const basePending = Math.max(0, Number((options || {}).basePending || 0) || 0);
   const cfg = (options || {}).config || {};
   const maxScrollRounds = Math.max(20, Math.min(1000, Number(cfg.maxScrollRounds || 240) || 240));
+  let lastGreetClickAt = 0;
+  let nextGreetClickAt = 0;
   const baseResult = () => ({
     greetMode: true,
     url: location.href,
@@ -1283,7 +1295,7 @@ async function greetFavoritedCandidates(options) {
           emitGreetLog(`${candidate.name}: 沟通失败 - ${result.reason || "未知原因"}`, { done, success, failed, pending, currentName: candidate.name });
         }
         pushProgress(`打招呼中：成功 ${baseSuccess + success}/${limit}`, candidate.name);
-        await sleep(randomGreetInterval());
+        await sleep(80 + Math.floor(Math.random() * 120));
         continue;
       }
 
@@ -1314,10 +1326,17 @@ async function greetFavoritedCandidates(options) {
       return { ok: false, reason: `按钮状态已变化: ${elementLabel(button).slice(0, 40)}` };
     }
     const beforeUrl = location.href;
+    const waited = await waitForGreetClickSlot();
+    if (await shouldStopGreetRun()) return { stopped: true };
     const clickCheck = clickElement(button);
     if (!clickCheck.ok) return clickCheck;
+    lastGreetClickAt = Date.now();
+    nextGreetClickAt = lastGreetClickAt + randomGreetInterval();
+    if (waited > 0) clickCheck.reason = `${clickCheck.reason || "已点击"}; 间隔保护等待 ${waited}ms`;
 
-    const deadline = Date.now() + 3600;
+    const confirmStarted = Date.now();
+    const optimisticConfirmMs = 1400;
+    const deadline = confirmStarted + 3600;
     let sawNoBlocker = false;
     while (Date.now() < deadline) {
       if (await shouldStopGreetRun()) return { stopped: true };
@@ -1361,6 +1380,9 @@ async function greetFavoritedCandidates(options) {
         }
       }
       sawNoBlocker = true;
+      if (Date.now() - confirmStarted >= optimisticConfirmMs) {
+        return { ok: true, reason: `已触发沟通点击，${optimisticConfirmMs}ms 内未见异常; ${clickCheck.reason || ""}` };
+      }
       await sleep(180);
     }
     return sawNoBlocker
@@ -1931,6 +1953,15 @@ async function greetFavoritedCandidates(options) {
     const min = Math.max(1000, Number(cfg.minIntervalMs || 1000) || 1000);
     const max = Math.max(min, Number(cfg.maxIntervalMs || 2000) || 2000);
     return min + Math.floor(Math.random() * (max - min + 1));
+  }
+
+  async function waitForGreetClickSlot() {
+    const min = Math.max(1000, Number(cfg.minIntervalMs || 1000) || 1000);
+    const minAllowedAt = lastGreetClickAt ? lastGreetClickAt + min : 0;
+    const targetAt = Math.max(minAllowedAt, nextGreetClickAt || 0);
+    const waitMs = Math.max(0, targetAt - Date.now());
+    if (waitMs > 0) await sleep(waitMs);
+    return waitMs;
   }
 
   function randomGreetIntervalPreview() {
@@ -2764,14 +2795,41 @@ async function favoriteInPage(item) {
   }
 
   function clickElement(el) {
+    if (!el || !document.contains(el)) return { ok: false, reason: "目标元素不存在" };
     el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
     const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return { ok: false, reason: "目标元素不可见" };
     const cx = rect.left + Math.max(1, rect.width / 2);
     const cy = rect.top + Math.max(1, rect.height / 2);
-    const opts = { bubbles: true, cancelable: true, view: window, button: 0, clientX: cx, clientY: cy };
-    ["mouseover", "mousemove", "mousedown", "mouseup", "click"].forEach((type) => {
-      el.dispatchEvent(new MouseEvent(type, opts));
+    const top = document.elementFromPoint(cx, cy);
+    const clickTarget = top && (el === top || el.contains(top) || top.contains(el)) ? top : el;
+    if (top && top !== el && !el.contains(top) && !top.contains(el)) {
+      return { ok: false, reason: `点击点被遮挡: ${describeElement(top)}` };
+    }
+    const mouseOpts = { bubbles: true, cancelable: true, view: window, button: 0, buttons: 1, clientX: cx, clientY: cy };
+    const plainMouseOpts = { bubbles: true, cancelable: true, view: window, button: 0, clientX: cx, clientY: cy };
+    const targets = Array.from(new Set([clickTarget, el].filter(Boolean)));
+    try {
+      if (typeof el.focus === "function") el.focus({ preventScroll: true });
+    } catch (_) {}
+    targets.forEach((target) => {
+      try {
+        target.dispatchEvent(new PointerEvent("pointerover", { ...mouseOpts, pointerId: 1, pointerType: "mouse", isPrimary: true }));
+        target.dispatchEvent(new PointerEvent("pointerenter", { ...mouseOpts, pointerId: 1, pointerType: "mouse", isPrimary: true }));
+        target.dispatchEvent(new MouseEvent("mouseover", plainMouseOpts));
+        target.dispatchEvent(new MouseEvent("mousemove", plainMouseOpts));
+        target.dispatchEvent(new PointerEvent("pointerdown", { ...mouseOpts, pointerId: 1, pointerType: "mouse", isPrimary: true }));
+        target.dispatchEvent(new MouseEvent("mousedown", mouseOpts));
+        target.dispatchEvent(new PointerEvent("pointerup", { ...plainMouseOpts, pointerId: 1, pointerType: "mouse", isPrimary: true }));
+        target.dispatchEvent(new MouseEvent("mouseup", plainMouseOpts));
+        target.dispatchEvent(new MouseEvent("click", plainMouseOpts));
+      } catch (_) {}
     });
+    try {
+      if (typeof clickTarget.click === "function") clickTarget.click();
+      else if (typeof el.click === "function") el.click();
+    } catch (_) {}
+    return { ok: true, reason: `点击命中 ${describeElement(clickTarget)}` };
   }
 
   function hoverElement(el) {
@@ -2806,10 +2864,14 @@ async function liveFavoriteInRecommendPool(options) {
   const baseSuccess = Math.max(0, Number((options || {}).baseSuccess || 0) || 0);
   const baseFailed = Math.max(0, Number((options || {}).baseFailed || 0) || 0);
   const basePending = Math.max(0, Number((options || {}).basePending || 0) || 0);
+  const batchIndex = Math.max(1, Number((options || {}).batch || 1) || 1);
   const externalProcessedKeys = Array.isArray((options || {}).processedKeys)
     ? (options || {}).processedKeys.map((key) => String(key || "")).filter(Boolean)
     : [];
   const filterConfig = ((options || {}).filterConfig) || {};
+  let lastLiveGreetClickAt = 0;
+  let nextLiveGreetClickAt = 0;
+  let cachedRecommendScrollTarget = null;
   const maxPages = Math.max(1, Math.min(10, Number(filterConfig.maxPages || 6) || 6));
   const baseResult = () => ({
     liveMode: true,
@@ -2874,7 +2936,7 @@ async function liveFavoriteInRecommendPool(options) {
   const jobId = currentRecommendJobId();
 
   logs.push(`实时模式 jobId=${jobId || "未发现"} mode=DOM`);
-  const runResult = await scanAndFavoriteVisibleCandidates(filterConfig, logs);
+  const runResult = await scanAndGreetVisibleCandidates(filterConfig, logs);
 
   return {
     ok: runResult.success > 0,
@@ -2894,7 +2956,7 @@ async function liveFavoriteInRecommendPool(options) {
     logs
   };
 
-  async function scanAndFavoriteVisibleCandidates(cfg, logsOut) {
+  async function scanAndGreetVisibleCandidates(cfg, logsOut) {
     let success = 0;
     let failed = 0;
     let pending = 0;
@@ -2904,6 +2966,7 @@ async function liveFavoriteInRecommendPool(options) {
     let noNewRounds = 0;
     const processed = new Set(externalProcessedKeys);
     const localProcessedKeys = [];
+    const rejectStats = {};
     const configuredMaxScrolls = Math.max(0, Number(cfg.maxDomScrolls || 0) || 0);
     const scaledMaxScrolls = Math.max(200, limit * 30);
     const maxScrolls = Math.max(10, Math.min(3000, Math.max(configuredMaxScrolls, scaledMaxScrolls)));
@@ -2939,36 +3002,63 @@ async function liveFavoriteInRecommendPool(options) {
         eligible
       };
     }
-    scrollRecommendListToTop();
-    await sleep(450);
-    pushProgress(`实时处理中：已检查 ${baseDone + done} 人，成功 ${progressText()}`);
+    const shouldStartAtTop = batchIndex <= 1
+      && baseDone === 0
+      && baseSuccess === 0
+      && externalProcessedKeys.length === 0;
+    if (shouldStartAtTop) {
+      scrollRecommendListToTop();
+      await sleep(320);
+    } else {
+      await sleep(90);
+    }
+    pushProgress(`实时打招呼中：已检查 ${baseDone + done} 人，成功 ${progressText()}`);
 
     for (let round = 0; success < limit && round <= maxScrolls; round += 1) {
       if (await shouldStopLiveRun()) {
         logsOut.push("收到停止请求，已停止实时筛选");
         return stoppedResult({ logs, success, failed, pending, done, scanned, eligible, processedKeys: localProcessedKeys });
       }
-      const candidates = collectDomRecommendCandidates(cfg, logsOut);
-      const nextCandidate = candidates.find((item) => !processed.has(candidateDedupeKey(item)));
-      logsOut.push(`DOM实时轮次 ${round + 1}: 当前视口 ${candidates.length} 张候选卡片，已检查 ${baseDone + done} 人，成功 ${progressText()}`);
-      if (candidates.length) {
+      const shouldLogRound = round < 5 || round % 10 === 0;
+      const candidates = collectDomRecommendCandidates(cfg, logsOut, shouldLogRound, processed);
+      const visibleQueue = candidates.filter((item) => !processed.has(candidateDedupeKey(item)));
+      const processedSeen = Number(candidates.processedCardCount || 0);
+      const processedOnlyRound = (candidates.length > 0 || processedSeen > 0) && visibleQueue.length === 0;
+      const blankRound = candidates.length === 0 && processedSeen === 0;
+      if (shouldLogRound || visibleQueue.length) {
+        logsOut.push(`DOM实时轮次 ${round + 1}: 当前视口 ${candidates.length} 张候选卡片，未处理 ${visibleQueue.length} 张，已检查 ${baseDone + done} 人，成功 ${progressText()}`);
+      }
+      if ((shouldLogRound || visibleQueue.length) && candidates.length) {
         logsOut.push(`DOM实时轮次 ${round + 1}: 视口顺序 ${candidates.map((item) => item.name).slice(0, 12).join(" / ")}`);
+      }
+      if (processedOnlyRound && shouldLogRound) {
+        logsOut.push(`DOM实时轮次 ${round + 1}: 当前视口候选人均已处理，快速滚动跳过`);
       }
       pushProgress(`实时轮次 ${round + 1}：已检查 ${baseDone + done} 人，成功 ${progressText()}`);
 
       let processedThisRound = 0;
-      if (nextCandidate) {
-        const candidate = nextCandidate;
+      for (const candidate of visibleQueue) {
+        if (success >= limit) break;
+        if (await shouldStopLiveRun()) {
+          logsOut.push("收到停止请求，已停止实时筛选");
+          return stoppedResult({ logs, success, failed, pending, done, scanned, eligible, processedKeys: localProcessedKeys });
+        }
         const key = candidateDedupeKey(candidate);
+        if (processed.has(key)) continue;
         processed.add(key);
         localProcessedKeys.push(key);
+        markCandidateCardProcessed(candidate.card, key);
         done += 1;
         scanned += 1;
         processedThisRound += 1;
 
         if (!candidate.result || !candidate.result.eligible) {
           const reason = candidate.result ? candidate.result.reason : "未通过筛选";
+          rememberRejectReason(rejectStats, reason);
           logsOut.push(`${candidate.name}: 筛选未通过 - ${reason}`);
+          if (done <= 8 || done % 15 === 0) {
+            logsOut.push(`${candidate.name}: 筛选文本 len=${normalizeText(candidate.text || "").length} "${normalizeText(candidate.text || "").slice(0, 120)}"`);
+          }
           pushProgress(`已检查 ${baseDone + done} 人，成功 ${progressText()}`, candidate.name);
           continue;
         }
@@ -2983,40 +3073,37 @@ async function liveFavoriteInRecommendPool(options) {
           return stoppedResult({ logs, success, failed, pending, done, scanned, eligible, processedKeys: localProcessedKeys });
         }
 
-        pushProgress(`正在处理 ${candidate.name}（已检查 ${baseDone + done} 人，成功 ${progressText()}）`, candidate.name);
+        pushProgress(`正在打招呼 ${candidate.name}（已检查 ${baseDone + done} 人，成功 ${progressText()}）`, candidate.name);
         logsOut.push(`${candidate.name}: 符合 - ${candidate.result.summary}`);
-        const fav = await favoriteDomCandidate(candidate);
-        if (fav.stopped) {
-          logsOut.push(`${candidate.name}: 已停止 - ${fav.reason || "用户停止"}`);
+        const greet = await greetDomCandidate(candidate);
+        if (greet.stopped) {
+          logsOut.push(`${candidate.name}: 已停止 - ${greet.reason || "用户停止"}`);
           return stoppedResult({ logs, success, failed, pending, done, scanned, eligible, processedKeys: localProcessedKeys });
         }
-        if (fav.blocked) {
-          logsOut.push(`${candidate.name}: 暂停 - ${fav.reason}`);
+        if (greet.blocked) {
+          logsOut.push(`${candidate.name}: 暂停 - ${greet.reason}`);
           pushProgress(`实时暂停：${candidate.name}`, candidate.name);
-          return { blocked: true, reason: fav.reason, logs, success, failed, pending, done, scanned, eligible, processedKeys: localProcessedKeys };
+          return { blocked: true, reason: greet.reason, logs, success, failed, pending, done, scanned, eligible, processedKeys: localProcessedKeys };
         }
-        if (fav.ok) {
+        if (greet.ok) {
           success += 1;
-          logsOut.push(`${candidate.name}: 收藏成功 - ${fav.detail || fav.method || ""}`);
-        } else if (fav.pendingVerify) {
+          logsOut.push(`${candidate.name}: 打招呼成功 - ${greet.detail || greet.method || greet.reason || ""}`);
+        } else if (greet.pendingVerify) {
           pending += 1;
-          logsOut.push(`${candidate.name}: 待核验 - ${fav.reason || ""}`);
+          logsOut.push(`${candidate.name}: 打招呼待核验 - ${greet.reason || ""}`);
         } else {
           failed += 1;
-          logsOut.push(`${candidate.name}: 收藏失败 - ${fav.reason || "未知"}`);
-          if (fav.detail) logsOut.push(`${candidate.name}: ${fav.detail}`);
+          logsOut.push(`${candidate.name}: 打招呼失败 - ${greet.reason || "未知"}`);
+          if (greet.detail) logsOut.push(`${candidate.name}: ${greet.detail}`);
         }
         pushProgress(`已检查 ${baseDone + done} 人：成功 ${progressText()}，失败 ${baseFailed + failed}，待核验 ${basePending + pending}`, candidate.name);
-        if (fav.ok) {
-          await sleep(900 + Math.floor(Math.random() * 650));
-        } else if (fav.pendingVerify) {
-          await sleep(650 + Math.floor(Math.random() * 450));
-        } else {
-          await sleep(250 + Math.floor(Math.random() * 250));
-        }
+        await sleep(80 + Math.floor(Math.random() * 140));
       }
 
       if (success >= limit) break;
+      if (Object.keys(rejectStats).length) {
+        logsOut.push(`筛选未通过统计: ${formatRejectStats(rejectStats)}`);
+      }
       if (processedThisRound === 0) {
         noNewRounds += 1;
       } else {
@@ -3032,33 +3119,94 @@ async function liveFavoriteInRecommendPool(options) {
         logsOut.push(`推荐列表已到底且没有新候选人：已检查 ${baseDone + done} 人，成功 ${progressText()}`);
         return { success, failed, pending, done, scanned, eligible, needsRefresh: success < limit, processedKeys: localProcessedKeys };
       }
-      await sleep(320 + Math.floor(Math.random() * 220));
+      if (moved && blankRound && noNewRounds >= 8) {
+        logsOut.push(`推荐列表连续 ${noNewRounds} 轮未识别到候选卡片，切换刷新补扫`);
+        return { success, failed, pending, done, scanned, eligible, needsRefresh: success < limit, processedKeys: localProcessedKeys };
+      }
+      await sleep(moved ? (processedOnlyRound ? 35 : 160 + Math.floor(Math.random() * 100)) : 60);
     }
 
     if (success < limit) {
-      logsOut.push(`实时模式未凑满目标：已检查 ${baseDone + done} 人，成功 ${progressText()}，推荐池可能已无更多可处理候选人`);
+      logsOut.push(`实时打招呼未凑满目标：已检查 ${baseDone + done} 人，成功 ${progressText()}，推荐池可能已无更多可处理候选人`);
     }
-    pushProgress(`实时处理完成：已检查 ${baseDone + done} 人，成功 ${progressText()}`);
+    pushProgress(`实时打招呼完成：已检查 ${baseDone + done} 人，成功 ${progressText()}`);
     return { success, failed, pending, done, scanned, eligible, needsRefresh: success < limit, processedKeys: localProcessedKeys };
   }
 
-  function collectDomRecommendCandidates(cfg, logsOut) {
+  function rememberRejectReason(stats, reason) {
+    const text = normalizeText(reason || "未通过筛选");
+    const buckets = [
+      [/学历关键词未命中/, "学历未命中"],
+      [/未找到英语能力关键词/, "英语未命中"],
+      [/分数 .*低于阈值/, "英语分数低"],
+      [/年龄 .* >/, "年龄超限"]
+    ];
+    const found = buckets.find(([pattern]) => pattern.test(text));
+    const key = found ? found[1] : text.slice(0, 28);
+    stats[key] = (stats[key] || 0) + 1;
+  }
+
+  function formatRejectStats(stats) {
+    return Object.entries(stats)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 6)
+      .map(([key, count]) => `${key} ${count}`)
+      .join("; ");
+  }
+
+  function collectDomRecommendCandidates(cfg, logsOut, logDetails = true, processedSet = null) {
     const out = [];
+    let processedCardCount = 0;
     const seenCards = new Set();
     const seenNames = new Set();
-    const buttons = findPageFavoriteButtons();
-    logsOut.push(`DOM收藏按钮候选: ${buttons.length} 个`);
-
-    for (const button of buttons) {
-      const card = findCandidateCardForButton(button);
-      if (!card || seenCards.has(card)) continue;
+    const cards = findCandidateCardsByText();
+    if (logDetails) logsOut.push(`DOM文本候选卡片: ${cards.length} 张`);
+    for (const card of cards) {
+      if (seenCards.has(card)) continue;
+      if (isMarkedProcessedCard(card)) {
+        processedCardCount += 1;
+        continue;
+      }
       if (isInsideOpenedDetailOverlay(card)) continue;
       if (!isInCurrentViewport(card)) continue;
       seenCards.add(card);
-      const text = normalizeText(card.innerText || card.textContent || "");
+      const text = candidateCardText(card);
+      const name = extractCandidateNameFromCard(card, text) || `候选人${out.length + 1}`;
+      const key = `${name}|${text.slice(0, 80)}`;
+      if (processedSet && processedSet.has(candidateDedupeKey({ name, text, card }))) {
+        processedCardCount += 1;
+        markCandidateCardProcessed(card, key);
+        continue;
+      }
+      if (seenNames.has(key)) continue;
+      seenNames.add(key);
+      const button = findGreetButton(card);
+      const result = evaluateCandidate({ text }, cfg);
+      out.push({ name, text, card, button, result, detail: describeCard(card, text) });
+    }
+
+    const greetButtons = (out.length || cards.length) ? [] : findPageGreetButtons();
+    if (logDetails) logsOut.push(`DOM打招呼按钮候选: ${greetButtons.length} 个`);
+
+    for (const button of greetButtons) {
+      const card = findCandidateCardForGreetButtonLive(button);
+      if (!card || seenCards.has(card)) continue;
+      if (isMarkedProcessedCard(card)) {
+        processedCardCount += 1;
+        continue;
+      }
+      if (isInsideOpenedDetailOverlay(card)) continue;
+      if (!isInCurrentViewport(card)) continue;
+      seenCards.add(card);
+      const text = candidateCardText(card);
       if (!text || text.length < 12) continue;
       const name = extractCandidateNameFromCard(card, text) || `候选人${out.length + 1}`;
       const key = `${name}|${text.slice(0, 80)}`;
+      if (processedSet && processedSet.has(candidateDedupeKey({ name, text, card }))) {
+        processedCardCount += 1;
+        markCandidateCardProcessed(card, key);
+        continue;
+      }
       if (seenNames.has(key)) continue;
       seenNames.add(key);
       const result = evaluateCandidate({ text }, cfg);
@@ -3072,23 +3220,272 @@ async function liveFavoriteInRecommendPool(options) {
       });
     }
 
-    if (!out.length) {
-      const cards = findCandidateCardsByText();
-      logsOut.push(`DOM文本候选卡片: ${cards.length} 张`);
-      for (const card of cards) {
-        if (seenCards.has(card)) continue;
-        if (isInsideOpenedDetailOverlay(card)) continue;
-        if (!isInCurrentViewport(card)) continue;
-        seenCards.add(card);
-        const text = normalizeText(card.innerText || card.textContent || "");
-        const name = extractCandidateNameFromCard(card, text) || `候选人${out.length + 1}`;
-        const button = findFavoriteButtonInCard(card);
-        const result = evaluateCandidate({ text }, cfg);
-        out.push({ name, text, card, button, result, detail: describeCard(card, text) });
+    const result = dedupeDomCandidates(out);
+    result.processedCardCount = processedCardCount;
+    return result;
+  }
+
+  function candidateCardText(card) {
+    const text = normalizeText(card ? card.innerText || card.textContent || "" : "");
+    if (text.length >= 90 && /岁|本科|硕士|博士|大专|经验|求职|期望|优势/.test(text)) return text;
+    const expanded = findLargerCandidateTextScope(card);
+    if (!expanded || expanded === card) return text;
+    const expandedText = normalizeText(expanded.innerText || expanded.textContent || "");
+    if (expandedText.length > text.length && expandedText.length <= 2200) return expandedText;
+    return text;
+  }
+
+  function findLargerCandidateTextScope(card) {
+    if (!card) return null;
+    let best = card;
+    let bestScore = 0;
+    let node = card;
+    for (let depth = 0; node && node !== document.body && depth < 6; depth += 1, node = node.parentElement) {
+      if (!isVisibleLoose(node)) continue;
+      if (isNavigationOrFilterElement(node)) continue;
+      if (isInsideOpenedDetailOverlay(node)) continue;
+      const rect = node.getBoundingClientRect();
+      if (!isInCurrentViewport(node)) continue;
+      if (rect.width < 260 || rect.height < 70) continue;
+      if (rect.height > Math.max(620, window.innerHeight * 0.9)) continue;
+      const text = normalizeText(node.innerText || node.textContent || "");
+      if (text.length < 40 || text.length > 2200) continue;
+      let score = 0;
+      if (/岁|本科|硕士|博士|大专/.test(text)) score += 30;
+      if (/期望|优势|工作经历|教育经历|求职/.test(text)) score += 35;
+      if (/英语|雅思|托福|六级|四级|专四|专八|海外|双语|翻译/.test(text)) score += 18;
+      if (extractCandidateNameFromCard(node, text)) score += 12;
+      score -= depth * 3;
+      if (score > bestScore) {
+        best = node;
+        bestScore = score;
       }
     }
+    return bestScore >= 45 ? best : card;
+  }
 
-    return dedupeDomCandidates(out);
+  function findPageGreetButtons() {
+    const selectors = [
+      "button",
+      "a",
+      "span",
+      "[role='button']",
+      "[title]",
+      "[aria-label]",
+      "[class*='btn-greet']",
+      "[class*='button-chat']",
+      "[class*='greet']",
+      "[class*='chat']"
+    ].join(",");
+    const seen = new Set();
+    const out = [];
+    document.querySelectorAll(selectors).forEach((el) => {
+      const target = el.closest("button,a,[role='button']") || el;
+      if (seen.has(target)) return;
+      seen.add(target);
+      if (!isVisibleLoose(target)) return;
+      if (isNavigationOrFilterElement(target)) return;
+      if (!isClearLiveGreetButton(target)) return;
+      out.push(target);
+    });
+    return out;
+  }
+
+  function findCandidateCardForGreetButtonLive(button) {
+    let best = null;
+    let bestScore = 0;
+    let node = button;
+    for (let depth = 0; node && node !== document.body && depth < 10; depth += 1, node = node.parentElement) {
+      if (!isVisibleLoose(node)) continue;
+      if (isNavigationOrFilterElement(node)) continue;
+      const rect = node.getBoundingClientRect();
+      if (!isInCurrentViewport(node)) continue;
+      if (rect.width < 220 || rect.height < 54) continue;
+      if (rect.height > Math.max(620, window.innerHeight * 0.88)) continue;
+      const text = normalizeText(node.innerText || node.textContent || "");
+      if (text.length < 20 || text.length > 2200) continue;
+      let score = 0;
+      if (/岁|本科|硕士|博士|大专|经验|求职|期望|在线|活跃|刚刚|沟通|简历|优势/.test(text)) score += 55;
+      if (/打招呼|沟通|立即沟通/.test(text)) score += 20;
+      if (extractCandidateNameFromCard(node, text)) score += 25;
+      if (rect.width >= 260 && rect.height >= 80) score += 12;
+      score -= depth * 4;
+      score -= Math.max(0, Math.floor((rect.height - 280) / 40));
+      if (score > bestScore) {
+        best = node;
+        bestScore = score;
+      }
+    }
+    return bestScore >= 55 ? best : null;
+  }
+
+  async function greetDomCandidate(candidate) {
+    if (await shouldStopLiveRun()) {
+      return { ok: false, stopped: true, reason: "用户停止" };
+    }
+    const cleared = await tryCloseDetailPanel();
+    if (!cleared) {
+      return {
+        ok: false,
+        blocked: true,
+        reason: "残留详情弹窗/iframe 无法自动关闭，请手动关闭后重试"
+      };
+    }
+    const card = candidate.card;
+    if (!card || !document.contains(card)) {
+      return { ok: false, reason: "候选卡片已从页面移除", detail: candidate.detail || "" };
+    }
+    const detailResult = await greetFromCandidateDetail(card, candidate);
+    if (detailResult.stopped) return detailResult;
+    if (detailResult.blocked || detailResult.ok || detailResult.pendingVerify) {
+      return {
+        ...detailResult,
+        detail: `${candidate.detail || ""}; ${detailResult.detail || ""}`
+      };
+    }
+    return {
+      ok: false,
+      reason: detailResult.reason || "DOM候选卡片和详情内均未找到可信沟通按钮",
+      detail: `${candidate.detail || ""}; ${detailResult.detail || ""}; ${describeClickableSamples(card)}`
+    };
+  }
+
+  async function greetFromCandidateDetail(card, candidate) {
+    if (await shouldStopLiveRun()) {
+      return { ok: false, stopped: true, reason: "用户停止" };
+    }
+    await tryCloseDetailPanel();
+    const opener = findDetailOpenTarget(card);
+    if (!opener) {
+      return {
+        ok: false,
+        reason: "推荐卡片未找到可安全打开详情的位置",
+        detail: "详情打开目标: 无"
+      };
+    }
+
+    const beforeUrl = location.href;
+    const openerInfo = describeElement(opener);
+    const openClick = await clickCandidateCardBody(card, opener, candidate);
+    if (!openClick.ok) {
+      return {
+        ok: false,
+        reason: "未能安全点击候选人卡片打开详情",
+        detail: `详情打开目标: ${openerInfo}; ${openClick.reason || ""}`
+      };
+    }
+
+    const deadline = Date.now() + 4200;
+    let lastDetail = "";
+    let detailCheckedNoCoworker = false;
+    while (Date.now() < deadline) {
+      if (await shouldStopLiveRun()) {
+        await tryCloseDetailPanel();
+        return { ok: false, stopped: true, reason: "用户停止" };
+      }
+      const recoverableDialog = await closeRecoverableLiveGreetDialog();
+      if (recoverableDialog.found) {
+        await tryCloseDetailPanel();
+        if (recoverableDialog.closed) {
+          return { ok: false, reason: `${recoverableDialog.reason}; 已自动关闭弹窗` };
+        }
+        return { ok: false, blocked: true, reason: `${recoverableDialog.reason}; 未找到可自动关闭按钮，请手动关闭弹窗` };
+      }
+      const blockers = detectBlockers();
+      if (blockers.length) {
+        return { ok: false, blocked: true, reason: `页面需要人工处理: ${blockers.join(", ")}` };
+      }
+
+      if (detailCheckedNoCoworker) {
+        const inlineButton = findGreetButton(card);
+        if (inlineButton && isClearLiveGreetButton(inlineButton)) {
+          const clickedInfo = describeElement(inlineButton);
+          const click = await clickLiveGreetButton(inlineButton) || { ok: true, reason: clickedInfo };
+          if (click.stopped) {
+            await tryCloseDetailPanel();
+            return { ok: false, stopped: true, reason: "用户停止" };
+          }
+          if (!click.ok) {
+            return {
+              ok: false,
+              reason: `点击沟通按钮失败: ${click.reason || "未知"}`,
+              detail: `详情打开目标: ${openerInfo}; ${clickedInfo}`
+            };
+          }
+          const confirm = await waitForGreetConfirm(card, inlineButton, beforeUrl, click.reason || clickedInfo);
+          await tryCloseDetailPanel();
+          return confirm.ok || confirm.blocked || confirm.pendingVerify
+            ? { ...confirm, method: "详情展开后卡片DOM", detail: `详情打开目标: ${openerInfo}; ${clickedInfo}; ${confirm.detail || ""}` }
+            : { ...confirm, detail: `详情打开目标: ${openerInfo}; ${clickedInfo}; ${confirm.detail || ""}` };
+        }
+      }
+
+      const scope = findOpenedDetailScope(card, beforeUrl);
+      if (scope) {
+        const verify = verifyDetailScopeForCandidate(scope, candidate);
+        if (!verify.ok) {
+          lastDetail = `详情范围未确认属于当前候选人: ${verify.reason}; ${describeElement(scope)}`;
+          const closedWrongDetail = await tryCloseDetailPanel(scope);
+          return {
+            ok: false,
+            reason: "打开了非当前候选人的详情，已关闭并跳过",
+            detail: `详情打开目标: ${openerInfo}; ${lastDetail}; 错误详情关闭=${closedWrongDetail ? "是" : "否"}`
+          };
+        }
+        const coworker = hasRecentCoworkerCommunicationRecord(scope, 30);
+        if (coworker.found) {
+          await tryCloseDetailPanel(scope);
+          return {
+            ok: false,
+            reason: "同事近30天内沟通过，已跳过",
+            detail: `详情打开目标: ${openerInfo}; ${coworker.detail || "发现近30天同事沟通记录"}`
+          };
+        }
+        detailCheckedNoCoworker = true;
+
+        const continuedButton = findContinuedCommunicationButton(scope) || findContinuedCommunicationButton(card);
+        if (continuedButton) {
+          await tryCloseDetailPanel(scope);
+          return {
+            ok: false,
+            reason: "候选人已沟通过，按钮为继续沟通，已跳过",
+            detail: `详情打开目标: ${openerInfo}; 详情范围: ${describeElement(scope)}; ${describeElement(continuedButton)}`
+          };
+        }
+
+        const button = findGreetButtonInDetailScope(scope) || findGreetButton(card);
+        if (button && isClearLiveGreetButton(button)) {
+          const clickedInfo = describeElement(button);
+          const click = await clickLiveGreetButton(button) || { ok: true, reason: clickedInfo };
+          if (click.stopped) {
+            await tryCloseDetailPanel(scope);
+            return { ok: false, stopped: true, reason: "用户停止" };
+          }
+          if (!click.ok) {
+            return {
+              ok: false,
+              reason: `点击沟通按钮失败: ${click.reason || "未知"}`,
+              detail: `详情打开目标: ${openerInfo}; 详情范围: ${describeElement(scope)}; ${clickedInfo}`
+            };
+          }
+          const confirm = await waitForGreetConfirm(scope, button, beforeUrl, click.reason || clickedInfo);
+          await tryCloseDetailPanel(scope);
+          return confirm.ok || confirm.blocked || confirm.pendingVerify
+            ? { ...confirm, method: "详情DOM", detail: `详情打开目标: ${openerInfo}; 详情范围: ${describeElement(scope)}; ${clickedInfo}; ${confirm.detail || ""}` }
+            : { ...confirm, detail: `详情打开目标: ${openerInfo}; 详情范围: ${describeElement(scope)}; ${clickedInfo}; ${confirm.detail || ""}` };
+        }
+        lastDetail = `详情范围: ${describeElement(scope)}; 详情内未发现可信沟通按钮`;
+      }
+
+      await sleep(160);
+    }
+
+    await tryCloseDetailPanel();
+    return {
+      ok: false,
+      reason: "详情页/侧栏未发现可信沟通按钮",
+      detail: `详情打开目标: ${openerInfo}; ${lastDetail || describeOpenedDetailCandidates(card, beforeUrl)}`
+    };
   }
 
   function findPageFavoriteButtons() {
@@ -3159,23 +3556,120 @@ async function liveFavoriteInRecommendPool(options) {
   }
 
   function findCandidateCardsByText() {
+    const sampled = findCandidateCardsByViewportScan();
+    if (sampled.length) return sampled;
     const roots = [
       ...document.querySelectorAll("li, [class*='geek-card'], [class*='card-item'], [class*='card'], [class*='geek-item'], [class*='recommend-item']")
     ].filter(isVisibleLoose);
     const out = [];
     for (const el of roots) {
-      if (isNavigationOrFilterElement(el)) continue;
       if (isInsideOpenedDetailOverlay(el)) continue;
       const rect = el.getBoundingClientRect();
-      const text = normalizeText(el.innerText || el.textContent || "");
       if (!isInCurrentViewport(el)) continue;
       if (rect.width < 220 || rect.height < 60) continue;
       if (rect.height > Math.max(560, window.innerHeight * 0.78)) continue;
+      if (isNavigationOrFilterElement(el)) continue;
+      const text = normalizeText(el.innerText || el.textContent || "");
       if (text.length < 20 || text.length > 1800) continue;
       if (!/岁|本科|硕士|博士|经验|求职|期望|在线|活跃|刚刚/.test(text)) continue;
       out.push(el);
     }
     return out;
+  }
+
+  function findCandidateCardsByViewportScan() {
+    if (!document.elementsFromPoint) return [];
+    const viewportW = window.innerWidth || document.documentElement.clientWidth || 0;
+    const viewportH = window.innerHeight || document.documentElement.clientHeight || 0;
+    if (viewportW < 320 || viewportH < 320) return [];
+    const xs = [
+      Math.floor(viewportW * 0.32),
+      Math.floor(viewportW * 0.48),
+      Math.floor(viewportW * 0.66),
+      Math.floor(viewportW * 0.82)
+    ].filter((x) => x > 80 && x < viewportW - 20);
+    const startY = 120;
+    const endY = Math.max(startY, viewportH - 80);
+    const step = Math.max(54, Math.min(112, Math.floor(viewportH / 8)));
+    const seen = new Set();
+    const out = [];
+
+    for (let y = startY; y <= endY; y += step) {
+      for (const x of xs) {
+        const stack = document.elementsFromPoint(x, y).slice(0, 8);
+        for (const el of stack) {
+          const card = findCandidateScopeFromPoint(el);
+          if (!card || seen.has(card)) continue;
+          seen.add(card);
+          out.push(card);
+        }
+      }
+    }
+
+    return out.sort((a, b) => {
+      const ar = a.getBoundingClientRect();
+      const br = b.getBoundingClientRect();
+      return ar.top - br.top || ar.left - br.left;
+    });
+  }
+
+  function findCandidateScopeFromPoint(el) {
+    let best = null;
+    let bestScore = 0;
+    for (let node = el, depth = 0; node && node !== document.body && depth < 8; depth += 1, node = node.parentElement) {
+      if (!isVisibleLoose(node)) continue;
+      if (isInsideOpenedDetailOverlay(node)) continue;
+      const rect = node.getBoundingClientRect();
+      if (!isInCurrentViewport(node)) continue;
+      if (rect.width < 220 || rect.height < 60) continue;
+      if (rect.height > Math.max(560, window.innerHeight * 0.78)) continue;
+      if (isNavigationOrFilterElement(node)) continue;
+      const text = normalizeText(node.innerText || node.textContent || "");
+      if (text.length < 20 || text.length > 1800) continue;
+      if (!isCandidateCardText(text)) continue;
+      let score = 0;
+      if (/岁|本科|硕士|博士|大专/.test(text)) score += 30;
+      if (/经验|求职|期望|优势|活跃|沟通|简历/.test(text)) score += 28;
+      if (extractCandidateNameFromCard(node, text)) score += 20;
+      if (rect.width >= 520 && rect.height >= 90) score += 15;
+      score -= depth * 4;
+      score -= Math.max(0, Math.floor((rect.height - 260) / 40));
+      if (score > bestScore) {
+        best = node;
+        bestScore = score;
+      }
+    }
+    return bestScore >= 52 ? best : null;
+  }
+
+  function isCandidateCardText(text) {
+    const value = normalizeText(text || "");
+    if (!/岁|本科|硕士|博士|大专|经验|求职|期望|在线|活跃|刚刚/.test(value)) return false;
+    if (/职位管理|推荐牛人|搜索|牛人管理|招聘规范|我的客服|筛选|沟通状态|求职意向/.test(value) && value.length > 260) return false;
+    return true;
+  }
+
+  function markCandidateCardProcessed(card, key) {
+    if (!card) return;
+    const rect = card.getBoundingClientRect ? card.getBoundingClientRect() : null;
+    if (!rect || rect.width < 220 || rect.height < 50 || rect.height > 420) return;
+    try {
+      card.__bossHelperProcessedKey = key || "1";
+      if (card.dataset) card.dataset.bossHelperProcessed = "1";
+    } catch (_) {}
+  }
+
+  function isMarkedProcessedCard(el) {
+    if (!el) return false;
+    for (let node = el; node && node !== document.body; node = node.parentElement) {
+      const rect = node.getBoundingClientRect ? node.getBoundingClientRect() : null;
+      const isCardSized = rect && rect.width >= 220 && rect.height >= 50 && rect.height <= 420;
+      if (isCardSized && (node.__bossHelperProcessedKey || (node.dataset && node.dataset.bossHelperProcessed === "1"))) {
+        return true;
+      }
+      if (!isCardSized && rect && rect.height > 620) break;
+    }
+    return false;
   }
 
   async function favoriteDomCandidate(candidate) {
@@ -3755,6 +4249,7 @@ async function liveFavoriteInRecommendPool(options) {
 
   async function tryCloseDetailPanel(scope) {
     const overlays = findOpenedDetailOverlays();
+    if (!scope && !overlays.length) return true;
     const roots = scope ? [scope, document.body, ...overlays] : [document.body, ...overlays];
     const nodes = [];
     for (const root of roots) {
@@ -3959,7 +4454,316 @@ async function liveFavoriteInRecommendPool(options) {
 
   function findGreetButton(card) {
     const nodes = Array.from(card.querySelectorAll("button,a,span,[role='button'],[title],[aria-label],[class*='btn']"));
-    return nodes.find((el) => isVisibleLoose(el) && /打招呼|沟通|greet|chat/i.test(elementSearchText(el))) || null;
+    const candidates = nodes
+      .filter((el) => isVisibleLoose(el) && isClearLiveGreetButton(el))
+      .sort((a, b) => scoreLiveGreetButton(b, card) - scoreLiveGreetButton(a, card));
+    return candidates[0] || null;
+  }
+
+  function findGreetButtonInDetailScope(scope) {
+    if (!scope) return null;
+    const selectors = [
+      "button",
+      "a",
+      "span",
+      "div",
+      "[role='button']",
+      "[title]",
+      "[aria-label]",
+      "[class*='btn-greet']",
+      "[class*='button-chat']",
+      "[class*='greet']",
+      "[class*='chat']"
+    ].join(",");
+    const seen = new Set();
+    const candidates = [];
+    scope.querySelectorAll(selectors).forEach((el) => {
+      const target = el.closest("button,a,[role='button']") || el;
+      if (seen.has(target)) return;
+      seen.add(target);
+      if (!isVisibleLoose(target)) return;
+      if (!isClearLiveGreetButton(target)) return;
+      candidates.push({ el: target, score: scoreLiveGreetButton(target, scope) });
+    });
+    candidates.sort((a, b) => b.score - a.score);
+    return candidates[0] ? candidates[0].el : null;
+  }
+
+  function findContinuedCommunicationButton(scope) {
+    if (!scope) return null;
+    const selectors = [
+      "button",
+      "a",
+      "span",
+      "div",
+      "[role='button']",
+      "[title]",
+      "[aria-label]",
+      "[class*='btn-greet']",
+      "[class*='button-chat']",
+      "[class*='greet']",
+      "[class*='chat']"
+    ].join(",");
+    const seen = new Set();
+    const candidates = [];
+    scope.querySelectorAll(selectors).forEach((el) => {
+      const target = el.closest("button,a,[role='button']") || el;
+      if (seen.has(target)) return;
+      seen.add(target);
+      if (!isVisibleLoose(target)) return;
+      if (!isContinuedCommunicationButton(target)) return;
+      candidates.push({ el: target, score: scoreLiveGreetButton(target, scope) });
+    });
+    candidates.sort((a, b) => b.score - a.score);
+    return candidates[0] ? candidates[0].el : null;
+  }
+
+  function isContinuedCommunicationButton(el) {
+    if (!el) return false;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 18 || rect.height < 16 || rect.width > 190 || rect.height > 90) return false;
+    if (el.disabled || el.getAttribute("disabled") !== null || el.getAttribute("aria-disabled") === "true") return false;
+    const label = normalizeText(elementLabel(el));
+    const meta = normalizeText([
+      label,
+      classText(el),
+      el.getAttribute("role") || "",
+      el.getAttribute("title") || "",
+      el.getAttribute("aria-label") || "",
+      el.getAttribute("data-title") || "",
+      el.getAttribute("data-tip") || "",
+      el.getAttribute("data-tooltip") || "",
+      el.getAttribute("data-type") || "",
+      el.getAttribute("data-click") || ""
+    ].join(" "));
+    const positive = /^(继续沟通|已沟通|沟通中|已打招呼|已发送)$/.test(label)
+      || (/btn-greet|button-chat|greet|chat/i.test(meta) && /继续沟通|已沟通|沟通中|已打招呼|已发送/i.test(meta));
+    const negative = /待沟通|沟通状态|同事沟通|沟通进度|沟通记录|沟通过|收藏|已收藏|取消收藏|转发|举报|不合适|查看|筛选|全部|新招呼|已回复|约面|交换|电话|微信|批量|职位管理/i.test(meta);
+    return positive && !negative;
+  }
+
+  function isClearLiveGreetButton(el) {
+    if (!el) return false;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 18 || rect.height < 16 || rect.width > 190 || rect.height > 90) return false;
+    if (el.disabled || el.getAttribute("disabled") !== null || el.getAttribute("aria-disabled") === "true") return false;
+    const label = normalizeText(elementLabel(el));
+    const meta = normalizeText([
+      label,
+      classText(el),
+      el.getAttribute("role") || "",
+      el.getAttribute("title") || "",
+      el.getAttribute("aria-label") || "",
+      el.getAttribute("data-title") || "",
+      el.getAttribute("data-tip") || "",
+      el.getAttribute("data-tooltip") || "",
+      el.getAttribute("data-type") || "",
+      el.getAttribute("data-click") || ""
+    ].join(" "));
+    const positive = /^(沟通|打招呼|立即沟通)$/.test(label)
+      || (/btn-greet|button-chat|greet|chat/i.test(meta) && /沟通|打招呼|greet|chat/i.test(meta));
+    const negative = /待沟通|沟通状态|同事沟通|沟通进度|沟通记录|沟通过|已沟通|沟通中|继续沟通|收藏|已收藏|取消收藏|转发|举报|不合适|查看|筛选|全部|新招呼|已回复|约面|交换|电话|微信|批量|职位管理/i.test(meta);
+    return positive && !negative;
+  }
+
+  function scoreLiveGreetButton(el, scope) {
+    const rect = el.getBoundingClientRect();
+    const scopeRect = scope && scope.getBoundingClientRect ? scope.getBoundingClientRect() : { top: 0, left: 0, width: window.innerWidth, height: window.innerHeight };
+    const label = normalizeText(elementLabel(el));
+    const meta = elementSearchText(el);
+    let score = 0;
+    if (/^(沟通|打招呼|立即沟通)$/.test(label)) score += 90;
+    if (/btn-greet|button-chat/i.test(meta)) score += 30;
+    if (/^(button|a)$/i.test(el.tagName)) score += 14;
+    if (el.getAttribute("role") === "button") score += 12;
+    if (rect.left > scopeRect.left + scopeRect.width * 0.52) score += 12;
+    if (rect.top >= scopeRect.top - 8 && rect.top <= scopeRect.top + Math.max(260, scopeRect.height * 0.45)) score += 8;
+    if (rect.width >= 48 && rect.height >= 24) score += 8;
+    return score;
+  }
+
+  async function waitForGreetConfirm(scope, button, beforeUrl, clickDetail) {
+    const started = Date.now();
+    const optimisticConfirmMs = 1400;
+    let sawNoBlocker = false;
+    while (Date.now() - started < 4200) {
+      if (await shouldStopLiveRun()) return { ok: false, stopped: true, reason: "用户停止" };
+      const recoverableDialog = await closeRecoverableLiveGreetDialog();
+      if (recoverableDialog.found) {
+        if (recoverableDialog.closed) {
+          return { ok: false, reason: `${recoverableDialog.reason}; 已自动关闭弹窗`, detail: clickDetail || "" };
+        }
+        return { ok: false, blocked: true, reason: `${recoverableDialog.reason}; 未找到可自动关闭按钮，请手动关闭弹窗`, detail: clickDetail || "" };
+      }
+      const blockers = detectBlockers();
+      if (blockers.length) {
+        return { ok: false, blocked: true, reason: `页面需要人工处理: ${blockers.join(", ")}`, detail: clickDetail || "" };
+      }
+      const toast = findLiveGreetSuccessToast();
+      if (toast) return { ok: true, reason: `页面提示: ${toast}`, detail: clickDetail || "" };
+      if (location.href !== beforeUrl && !isRecommendPage()) {
+        return {
+          ok: false,
+          blocked: true,
+          pendingVerify: true,
+          reason: "点击后离开推荐牛人页，已停止继续点击",
+          detail: clickDetail || ""
+        };
+      }
+      if (!button || !document.contains(button) || !isVisibleLoose(button)) {
+        return { ok: true, reason: "按钮消失或列表刷新", detail: clickDetail || "" };
+      }
+      const label = elementLabel(button);
+      if (/已沟通|沟通中|继续沟通|已打招呼|已发送|聊天/.test(label) && !isClearLiveGreetButton(button)) {
+        return { ok: true, reason: `按钮变为 ${label.slice(0, 20)}`, detail: clickDetail || "" };
+      }
+      if (scope && document.contains(scope)) {
+        const scopeText = normalizeText(scope.innerText || scope.textContent || "");
+        if (/已沟通|沟通中|继续沟通|已打招呼|已发送|聊天/.test(scopeText) && !/待沟通/.test(scopeText.slice(0, 180))) {
+          return { ok: true, reason: "候选人状态已变化", detail: clickDetail || "" };
+        }
+      }
+      sawNoBlocker = true;
+      if (Date.now() - started >= optimisticConfirmMs) {
+        return {
+          ok: true,
+          reason: `已触发沟通点击，${optimisticConfirmMs}ms 内未见异常`,
+          detail: clickDetail || ""
+        };
+      }
+      await sleep(180);
+    }
+    return sawNoBlocker
+      ? { ok: false, pendingVerify: true, reason: `已点击但未看到页面确认态; ${clickDetail || ""}` }
+      : { ok: false, pendingVerify: true, reason: "已点击但未完成确认等待" };
+  }
+
+  function findLiveGreetSuccessToast() {
+    const selectors = [
+      "[role='alert']",
+      "[class*='toast']",
+      "[class*='message']",
+      "[class*='notice']",
+      "[class*='tips']",
+      "[class*='tip']",
+      "[class*='notify']"
+    ].join(",");
+    const nodes = Array.from(document.querySelectorAll(selectors));
+    for (const el of nodes) {
+      if (!isVisibleLoose(el)) continue;
+      const text = normalizeText(el.innerText || el.textContent || "");
+      if (!text || text.length > 140) continue;
+      if (/(打招呼|沟通|招呼|消息).{0,12}(成功|已发送)|发送成功|已沟通/.test(text)) return text.slice(0, 90);
+      if (/验证码|安全验证|登录|上限|频繁/.test(text)) return "";
+    }
+    return "";
+  }
+
+  async function closeRecoverableLiveGreetDialog() {
+    const found = findRecoverableLiveGreetDialog();
+    if (!found) return { found: false, closed: false, reason: "" };
+
+    const close = findRecoverableLiveDialogClose(found.el);
+    if (close) {
+      const click = clickElement(close);
+      await sleep(280);
+      if (!document.contains(found.el) || !isVisibleLoose(found.el) || !isRecoverableLiveGreetText(found.el.innerText || found.el.textContent || "")) {
+        return { found: true, closed: true, reason: found.reason };
+      }
+      pressEscape();
+      await sleep(220);
+      return {
+        found: true,
+        closed: !document.contains(found.el) || !isVisibleLoose(found.el),
+        reason: `${found.reason}; 关闭按钮=${click.reason || describeElement(close)}`
+      };
+    }
+
+    pressEscape();
+    await sleep(260);
+    return {
+      found: true,
+      closed: !document.contains(found.el) || !isVisibleLoose(found.el),
+      reason: `${found.reason}; 未找到明确关闭按钮`
+    };
+  }
+
+  function findRecoverableLiveGreetDialog() {
+    const selectors = [
+      "[role='dialog']",
+      "[role='alertdialog']",
+      ".boss-popup",
+      ".dialog-container",
+      "[class*='dialog']",
+      "[class*='modal']",
+      "[class*='popup']",
+      "[class*='toast']",
+      "[class*='message']",
+      "[class*='notice']",
+      "[class*='tips']"
+    ].join(",");
+    const nodes = Array.from(document.querySelectorAll(selectors))
+      .filter((el) => isVisibleLoose(el))
+      .map((el) => {
+        const text = normalizeText(el.innerText || el.textContent || "");
+        const rect = el.getBoundingClientRect();
+        return { el, text, rect };
+      })
+      .filter((item) => item.text.length >= 4 && item.text.length <= 900 && item.rect.width >= 80 && item.rect.height >= 30);
+    for (const item of nodes) {
+      if (!isRecoverableLiveGreetText(item.text)) continue;
+      if (/验证码|安全验证|人机验证|登录|扫码|身份验证/.test(item.text)) continue;
+      return {
+        el: item.el,
+        reason: normalizeText(item.text).slice(0, 140)
+      };
+    }
+    return null;
+  }
+
+  function isRecoverableLiveGreetText(text) {
+    text = normalizeText(text || "");
+    return /(岗位|职位|招聘岗位|招聘职位).{0,16}(关闭|已关闭|下线|已下线|暂停|停止|失效|不存在|不可用)|无法沟通|不能沟通|暂不支持沟通|不可沟通|当前.{0,12}(不能|无法).{0,8}沟通|沟通.{0,12}(失败|不可用)/.test(text);
+  }
+
+  function findRecoverableLiveDialogClose(dialog) {
+    if (!dialog) return null;
+    const controls = Array.from(dialog.querySelectorAll("button,a,span,i,[role='button'],[title],[aria-label],[class*='close'],[class*='cancel']"))
+      .filter((el) => isVisibleLoose(el));
+    const labeled = controls.find((el) => {
+      const label = normalizeText(elementLabel(el));
+      return /^(知道了|我知道了|确定|确认|关闭|好的|好|取消)$/.test(label);
+    });
+    if (labeled) return labeled;
+
+    const closeIcon = controls
+      .filter((el) => {
+        const meta = normalizeText(`${elementLabel(el)} ${classText(el)} ${el.getAttribute("title") || ""} ${el.getAttribute("aria-label") || ""}`);
+        if (!/close|cancel|关闭|取消|icon-close/i.test(meta)) return false;
+        const rect = el.getBoundingClientRect();
+        return rect.width >= 8 && rect.height >= 8 && rect.width <= 80 && rect.height <= 80;
+      })
+      .sort((a, b) => {
+        const ar = a.getBoundingClientRect();
+        const br = b.getBoundingClientRect();
+        return (br.top - ar.top) || (br.left - ar.left);
+      })[0];
+    return closeIcon || null;
+  }
+
+  function randomLiveGreetInterval() {
+    const minMs = 1000;
+    const maxMs = 2000;
+    return minMs + Math.floor(Math.random() * (maxMs - minMs + 1));
+  }
+
+  async function waitForLiveGreetClickSlot() {
+    const minMs = 1000;
+    const minAllowedAt = lastLiveGreetClickAt ? lastLiveGreetClickAt + minMs : 0;
+    const targetAt = Math.max(minAllowedAt, nextLiveGreetClickAt || 0);
+    const waitMs = Math.max(0, targetAt - Date.now());
+    if (waitMs > 0) await sleep(waitMs);
+    return waitMs;
   }
 
   function collectTooltipText(anchor) {
@@ -4544,26 +5348,64 @@ async function liveFavoriteInRecommendPool(options) {
   }
 
   function scrollRecommendList() {
-    let moved = false;
-    scrollTargets().forEach((target) => {
-      const before = target.scrollTop;
-      const nextTop = Math.min(target.scrollTop + Math.max(420, target.clientHeight * 0.75), target.scrollHeight);
-      target.scrollTo({ top: nextTop, behavior: "instant" });
-      if (Math.abs(target.scrollTop - before) > 8 || Math.abs(nextTop - before) > 8) moved = true;
-    });
-    return moved;
+    if (cachedRecommendScrollTarget && isUsableScrollTarget(cachedRecommendScrollTarget)) {
+      const moved = scrollOneTarget(cachedRecommendScrollTarget);
+      if (moved) return true;
+      cachedRecommendScrollTarget = null;
+    }
+    for (const target of scrollTargets()) {
+      if (scrollOneTarget(target)) {
+        cachedRecommendScrollTarget = target;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function scrollOneTarget(target) {
+    if (!target || !isUsableScrollTarget(target)) return false;
+    const before = target.scrollTop;
+    const maxTop = Math.max(0, target.scrollHeight - target.clientHeight);
+    if (maxTop - before <= 8) return false;
+    const delta = Math.max(360, Math.min(720, Math.floor(target.clientHeight * 0.72)));
+    const nextTop = Math.min(before + delta, maxTop);
+    target.scrollTo({ top: nextTop, behavior: "instant" });
+    return Math.abs(target.scrollTop - before) > 8;
+  }
+
+  function isUsableScrollTarget(target) {
+    return !!target
+      && (target === document.scrollingElement
+        || target === document.documentElement
+        || target === document.body
+        || document.contains(target));
   }
 
   function scrollTargets() {
-    const targets = [document.scrollingElement || document.documentElement];
+    const targets = [];
+    const doc = document.scrollingElement || document.documentElement;
+    if (doc && doc.scrollHeight > doc.clientHeight + 60) targets.push(doc);
     document.querySelectorAll("[class*='list'], [class*='content'], [class*='main'], [class*='scroll']").forEach((el) => {
       const style = getComputedStyle(el);
       const rect = el.getBoundingClientRect();
       if (rect.width < 240 || rect.height < 220) return;
+      if (rect.bottom < 120 || rect.top > window.innerHeight - 80) return;
       if (!/(auto|scroll)/.test(`${style.overflowY} ${style.overflow}`)) return;
       if (el.scrollHeight > el.clientHeight + 60) targets.push(el);
     });
-    return Array.from(new Set(targets));
+    return Array.from(new Set(targets)).sort((a, b) => scoreScrollTarget(b) - scoreScrollTarget(a));
+  }
+
+  function scoreScrollTarget(el) {
+    const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { top: 0, left: 0, width: window.innerWidth, height: window.innerHeight };
+    const meta = normalizeText(`${classText(el)} ${el.id || ""} ${el.getAttribute ? el.getAttribute("role") || "" : ""}`);
+    let score = 0;
+    if (/recommend|geek|card|list|scroll|content|main|牛人|候选/i.test(meta)) score += 35;
+    if (el.querySelector && el.querySelector(".name,[class*='geek'],[class*='card'],[class*='recommend-item'],[class*='btn-greet'],[class*='button-chat']")) score += 45;
+    if (rect.top < window.innerHeight && rect.bottom > 120) score += 30;
+    if (rect.width >= 520 && rect.height >= 360) score += 20;
+    score += Math.min(20, Math.floor((el.clientHeight || 0) / 80));
+    return score;
   }
 
   function describeElement(el) {
@@ -4634,14 +5476,110 @@ async function liveFavoriteInRecommendPool(options) {
   }
 
   function clickElement(el) {
+    if (!el || !document.contains(el)) return { ok: false, reason: "目标元素不存在" };
     el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
     const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return { ok: false, reason: "目标元素不可见" };
     const cx = rect.left + Math.max(1, rect.width / 2);
     const cy = rect.top + Math.max(1, rect.height / 2);
-    const opts = { bubbles: true, cancelable: true, view: window, button: 0, clientX: cx, clientY: cy };
-    ["mouseover", "mousemove", "mousedown", "mouseup", "click"].forEach((type) => {
-      el.dispatchEvent(new MouseEvent(type, opts));
+    const top = document.elementFromPoint(cx, cy);
+    const clickTarget = top && (el === top || el.contains(top) || top.contains(el)) ? top : el;
+    if (top && top !== el && !el.contains(top) && !top.contains(el)) {
+      return { ok: false, reason: `点击点被遮挡: ${describeElement(top)}` };
+    }
+    const mouseOpts = { bubbles: true, cancelable: true, view: window, button: 0, buttons: 1, clientX: cx, clientY: cy };
+    const plainMouseOpts = { bubbles: true, cancelable: true, view: window, button: 0, clientX: cx, clientY: cy };
+    const targets = Array.from(new Set([clickTarget, el].filter(Boolean)));
+    try {
+      if (typeof el.focus === "function") el.focus({ preventScroll: true });
+    } catch (_) {}
+    targets.forEach((target) => {
+      try {
+        target.dispatchEvent(new PointerEvent("pointerover", { ...mouseOpts, pointerId: 1, pointerType: "mouse", isPrimary: true }));
+        target.dispatchEvent(new PointerEvent("pointerenter", { ...mouseOpts, pointerId: 1, pointerType: "mouse", isPrimary: true }));
+        target.dispatchEvent(new MouseEvent("mouseover", plainMouseOpts));
+        target.dispatchEvent(new MouseEvent("mousemove", plainMouseOpts));
+        target.dispatchEvent(new PointerEvent("pointerdown", { ...mouseOpts, pointerId: 1, pointerType: "mouse", isPrimary: true }));
+        target.dispatchEvent(new MouseEvent("mousedown", mouseOpts));
+        target.dispatchEvent(new PointerEvent("pointerup", { ...plainMouseOpts, pointerId: 1, pointerType: "mouse", isPrimary: true }));
+        target.dispatchEvent(new MouseEvent("mouseup", plainMouseOpts));
+        target.dispatchEvent(new MouseEvent("click", plainMouseOpts));
+      } catch (_) {}
     });
+    try {
+      if (typeof clickTarget.click === "function") clickTarget.click();
+      else if (typeof el.click === "function") el.click();
+    } catch (_) {}
+    return { ok: true, reason: `点击命中 ${describeElement(clickTarget)}` };
+  }
+
+  async function clickLiveGreetButton(el) {
+    if (!el || !document.contains(el)) return { ok: false, reason: "目标元素不存在" };
+    if (el.disabled || el.getAttribute("disabled") !== null || el.getAttribute("aria-disabled") === "true") {
+      return { ok: false, reason: "沟通按钮不可用" };
+    }
+    el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return { ok: false, reason: "目标元素不可见" };
+    const cx = rect.left + Math.max(2, rect.width / 2);
+    const cy = rect.top + Math.max(2, rect.height / 2);
+    const top = document.elementFromPoint(cx, cy);
+    const covered = top && top !== el && !el.contains(top) && !top.contains(el);
+    const actionTargets = collectLiveGreetClickTargets(el);
+    if (!actionTargets.length) return { ok: false, reason: "未找到可点击的沟通控件" };
+    const waited = await waitForLiveGreetClickSlot();
+    if (await shouldStopLiveRun()) return { ok: false, stopped: true, reason: "用户停止" };
+    const mouseOpts = { bubbles: true, cancelable: true, view: window, button: 0, buttons: 1, clientX: cx, clientY: cy };
+    const plainMouseOpts = { bubbles: true, cancelable: true, view: window, button: 0, clientX: cx, clientY: cy };
+    try {
+      if (typeof el.focus === "function") el.focus({ preventScroll: true });
+    } catch (_) {}
+    actionTargets.forEach((target) => {
+      try {
+        target.dispatchEvent(new PointerEvent("pointerover", { ...mouseOpts, pointerId: 1, pointerType: "mouse", isPrimary: true }));
+        target.dispatchEvent(new PointerEvent("pointerenter", { ...mouseOpts, pointerId: 1, pointerType: "mouse", isPrimary: true }));
+        target.dispatchEvent(new MouseEvent("mouseover", plainMouseOpts));
+        target.dispatchEvent(new MouseEvent("mousemove", plainMouseOpts));
+        target.dispatchEvent(new PointerEvent("pointerdown", { ...mouseOpts, pointerId: 1, pointerType: "mouse", isPrimary: true }));
+        target.dispatchEvent(new MouseEvent("mousedown", mouseOpts));
+        target.dispatchEvent(new PointerEvent("pointerup", { ...plainMouseOpts, pointerId: 1, pointerType: "mouse", isPrimary: true }));
+        target.dispatchEvent(new MouseEvent("mouseup", plainMouseOpts));
+        target.dispatchEvent(new MouseEvent("click", plainMouseOpts));
+      } catch (_) {}
+    });
+    actionTargets.forEach((target) => {
+      try {
+        if (typeof target.click === "function") target.click();
+      } catch (_) {}
+    });
+    lastLiveGreetClickAt = Date.now();
+    nextLiveGreetClickAt = lastLiveGreetClickAt + randomLiveGreetInterval();
+    const waitDetail = waited > 0 ? `; 间隔保护等待 ${waited}ms` : "";
+    return {
+      ok: true,
+      reason: covered
+        ? `沟通按钮已直接触发，中心点被遮挡: ${describeElement(top)}${waitDetail}`
+        : `沟通按钮已直接触发 ${describeElement(actionTargets[0])}${waitDetail}`
+    };
+  }
+
+  function collectLiveGreetClickTargets(el) {
+    const targets = [];
+    const add = (target) => {
+      if (!target || targets.includes(target) || !document.contains(target)) return;
+      if (!isVisibleLoose(target)) return;
+      targets.push(target);
+    };
+    add(el);
+    add(el.closest("button,a,[role='button']"));
+    let node = el.parentElement;
+    for (let depth = 0; node && node !== document.body && depth < 5; depth += 1, node = node.parentElement) {
+      const meta = normalizeText([classText(node), elementLabel(node), node.getAttribute("role") || ""].join(" "));
+      if (/btn-greet|btn-doc|button-chat|button-list|operate-side|打招呼|立即沟通|沟通/.test(meta)) {
+        add(node);
+      }
+    }
+    return targets;
   }
 
   function hoverElement(el) {
@@ -4744,14 +5682,16 @@ async function liveFavoriteInRecommendPool(options) {
   function detectBlockers() {
     const text = document.body ? document.body.innerText || "" : "";
     const blockers = [];
-    const securityHints = ["安全验证", "身份验证", "验证码", "拖动滑块", "滑块验证", "人机验证", "访问异常", "操作频繁"];
+    const securityHints = ["安全验证", "身份验证", "验证码", "拖动滑块", "滑块验证", "人机验证", "访问异常", "操作频繁", "环境异常"];
     const loginHints = ["登录/注册", "扫码登录", "登录后继续", "当前登录状态已失效", "求职登录", "注册登录"];
-    const recruiterHints = ["职位管理", "推荐牛人", "牛人管理", "沟通", "意向沟通"];
+    const upperLimitHints = ["今日沟通已达上限", "打招呼次数已达上限", "今日招呼已达上限", "沟通次数已达上限", "已达今日上限"];
+    const recruiterHints = ["职位管理", "推荐牛人", "牛人管理", "沟通", "意向沟通", "收藏牛人", "互动"];
     if (securityHints.some((hint) => text.includes(hint))) blockers.push("安全验证/验证码");
+    if (upperLimitHints.some((hint) => text.includes(hint))) blockers.push("沟通/打招呼上限");
     if (loginHints.some((hint) => text.includes(hint)) && !recruiterHints.some((hint) => text.includes(hint))) {
       blockers.push("登录失效或待登录");
     }
-    return blockers;
+    return Array.from(new Set(blockers));
   }
 
   function readCookie(name) {

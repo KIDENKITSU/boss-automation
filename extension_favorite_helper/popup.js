@@ -98,7 +98,7 @@ async function startLiveRun() {
   const liveLimit = readLiveLimit();
   els.done.textContent = "0";
   els.success.textContent = "0";
-  setStatus("running", "实时筛选中");
+  setStatus("running", "实时打招呼中");
   await chrome.runtime.sendMessage({ type: "START_LIVE", limit: liveLimit });
   await refreshState();
 }
