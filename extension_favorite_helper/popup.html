@@ -11,14 +11,24 @@
       <h1>收藏助手</h1>
       <div class="headRight">
         <small id="version">v?</small>
-        <span id="status" class="status">等待导入</span>
+        <span id="status" class="status">准备就绪</span>
       </div>
     </header>
 
-    <label class="file">
-      <span>候选人 JSON</span>
-      <input id="fileInput" type="file" accept="application/json,.json">
-    </label>
+    <section class="licenseBox" id="licenseBox">
+      <div class="licenseTop">
+        <strong>授权状态</strong>
+        <span id="licenseBadge" class="licenseBadge pending">检查中</span>
+      </div>
+      <div id="licenseDetail" class="licenseDetail">正在检查本机授权...</div>
+      <div class="licenseForm">
+        <input id="licenseInput" type="text" placeholder="付款后粘贴爱发电订单号" autocomplete="off" spellcheck="false">
+        <button id="activateBtn" type="button">激活</button>
+        <button id="refreshLicenseBtn" type="button">重新检测</button>
+      </div>
+      <button id="purchaseBtn" class="purchaseBtn" type="button">购买授权</button>
+      <div id="licenseCooldown" class="licenseCooldown"></div>
+    </section>
 
     <section class="meta">
       <div class="targetBox">
@@ -29,13 +39,21 @@
       <div><b id="success">0</b><span>本次成功</span></div>
     </section>
 
-    <ol id="candidateList"></ol>
+    <section class="jobBox">
+      <div class="jobTop">
+        <strong>目标岗位</strong>
+        <button id="loadJobsBtn" type="button">读取岗位</button>
+      </div>
+      <select id="jobSelect">
+        <option value="">当前页面岗位</option>
+      </select>
+      <div id="jobHint" class="jobHint">可先打开推荐牛人页，点击“读取岗位”，再按城市选择要跑的岗位。</div>
+    </section>
 
     <div class="actions">
-      <button id="startBtn" disabled>开始收藏</button>
       <button id="liveBtn">实时打招呼</button>
-      <button id="greetBtn">开始打招呼</button>
       <button id="diagnoseBtn">诊断当前页</button>
+      <button id="pauseBtn" disabled>暂停</button>
       <button id="stopBtn" disabled>停止</button>
     </div>
 

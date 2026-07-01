@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "BOSS Candidate Favorite Helper",
+  "version": "0.7.35",
+  "description": "Screens BOSS candidates in-page and runs paid favorite or greeting actions.",
+  "permissions": ["activeTab", "debugger", "scripting", "storage", "tabs", "webNavigation"],
+  "host_permissions": ["https://www.zhipin.com/*", "https://api.sxhrhelper.asia/*"],
+  "background": {
+    "service_worker": "service_worker.js"
+  },
+  "action": {
+    "default_title": "BOSS Favorite Helper",
+    "default_popup": "popup.html"
+  }
+}

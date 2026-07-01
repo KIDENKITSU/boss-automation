@@ -1,6 +1,11 @@
 const STATE_KEY = "favoriteHelperState";
-const EXT_VERSION = "0.6.44";
+const EXT_VERSION = "0.7.35";
 const STOP_KEY = "favoriteHelperStopRequested";
+const LICENSE_KEY = "favoriteHelperLicense";
+const DEVICE_KEY = "favoriteHelperDeviceId";
+const LICENSE_REFRESH_KEY = "favoriteHelperLicenseRefresh";
+const LICENSE_API_BASE = "https://api.sxhrhelper.asia";
+const LICENSE_REFRESH_COOLDOWN_STEPS_MS = [30 * 1000, 60 * 1000, 5 * 60 * 1000];
 const DEFAULT_LIVE_LIMIT = 10;
 const MAX_LIVE_LIMIT = 100;
 const MAX_LIVE_REFRESHES = 30;
@@ -54,28 +59,78 @@ const DEFAULT_STATE = {
   failed: 0,
   pending: 0,
   blocked: false,
+  paused: false,
+  targetJob: null,
   currentName: "",
   logs: []
 };
 
 let stopRequested = false;
+let pauseRequested = false;
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (!message || !message.type) return false;
 
   if (message.type === "GET_STATE") {
-    getState().then((state) => {
-      sendResponse({ ...state, runtimeVersion: EXT_VERSION });
+    getStateWithLicense().then(sendResponse);
+    return true;
+  }
+
+  if (message.type === "CHECK_LICENSE") {
+    checkLicense({ refresh: true }).then((license) => {
+      sendResponse({ ok: !!license.active, license, reason: license.reason || "" });
+    }).catch((error) => {
+      sendResponse({ ok: false, reason: error && error.message ? error.message : String(error) });
+    });
+    return true;
+  }
+
+  if (message.type === "ACTIVATE_LICENSE") {
+    activateLicense(message.licenseKey).then((license) => {
+      sendResponse({ ok: !!license.active, license, reason: license.reason || "" });
+    }).catch((error) => {
+      sendResponse({ ok: false, reason: error && error.message ? error.message : String(error) });
+    });
+    return true;
+  }
+
+  if (message.type === "REFRESH_LICENSE") {
+    manualRefreshLicense().then((license) => {
+      sendResponse({ ok: !!license.active, license, reason: license.reason || "" });
+    }).catch((error) => {
+      sendResponse({ ok: false, reason: error && error.message ? error.message : String(error) });
     });
     return true;
   }
 
   if (message.type === "STOP") {
     stopRequested = true;
+    pauseRequested = false;
     appendLog("收到停止请求");
     chrome.storage.local.set({ [STOP_KEY]: true }).then(() => (
-      patchState({ running: false, stopped: true, status: "stopped", message: "已停止", currentName: "" })
+      patchState({ running: false, stopped: true, paused: false, status: "stopped", message: "已停止", currentName: "" })
     )).then(sendResponse);
+    return true;
+  }
+
+  if (message.type === "PAUSE_LIVE") {
+    pauseLiveRun().then(sendResponse).catch((error) => {
+      sendResponse({ ok: false, error: error && error.message ? error.message : String(error) });
+    });
+    return true;
+  }
+
+  if (message.type === "RESUME_LIVE") {
+    runWithLicenseGate(resumeLiveRun).then(sendResponse).catch(async (error) => {
+      const text = error && error.message ? error.message : String(error);
+      await patchState({
+        running: false,
+        status: "error",
+        blocked: true,
+        message: text
+      });
+      sendResponse({ ok: false, error: text });
+    });
     return true;
   }
 
@@ -95,9 +150,18 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true;
   }
 
+  if (message.type === "GET_RECOMMEND_JOBS") {
+    collectRecommendJobsFromActivePage().then(sendResponse).catch(async (error) => {
+      const text = error && error.message ? error.message : String(error);
+      await appendLog(`读取岗位异常: ${text}`);
+      sendResponse({ ok: false, error: text, jobs: [] });
+    });
+    return true;
+  }
+
   if (message.type === "START") {
     const items = Array.isArray(message.items) ? message.items : [];
-    runQueue(items).then(sendResponse).catch(async (error) => {
+    runWithLicenseGate(() => runQueue(items)).then(sendResponse).catch(async (error) => {
       const text = error && error.message ? error.message : String(error);
       await patchState({
         running: false,
@@ -112,7 +176,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
   if (message.type === "START_LIVE") {
     const limit = normalizeLiveLimit(message.limit);
-    runLiveRecommend(limit).then(sendResponse).catch(async (error) => {
+    const targetJob = normalizeTargetJob(message.targetJob);
+    runWithLicenseGate(() => runLiveRecommend(limit, targetJob)).then(sendResponse).catch(async (error) => {
       const text = error && error.message ? error.message : String(error);
       await patchState({
         running: false,
@@ -127,7 +192,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
   if (message.type === "START_GREET") {
     const limit = normalizeLiveLimit(message.limit);
-    runGreetFavorites(limit).then(sendResponse).catch(async (error) => {
+    runWithLicenseGate(() => runGreetFavorites(limit)).then(sendResponse).catch(async (error) => {
       const text = error && error.message ? error.message : String(error);
       await patchState({
         running: false,
@@ -242,20 +307,43 @@ async function runQueue(items) {
   return { ok: true };
 }
 
-async function runLiveRecommend(rawLimit) {
+async function runLiveRecommend(rawLimit, targetJob = null, resume = null) {
   const limit = normalizeLiveLimit(rawLimit);
   stopRequested = false;
+  pauseRequested = false;
   await chrome.storage.local.set({ [STOP_KEY]: false });
+  const resumeData = resume && typeof resume === "object" ? resume : {};
+  const base = {
+    success: Math.max(0, Number(resumeData.success || 0) || 0),
+    failed: Math.max(0, Number(resumeData.failed || 0) || 0),
+    pending: Math.max(0, Number(resumeData.pending || 0) || 0),
+    done: Math.max(0, Number(resumeData.done || 0) || 0),
+    scanned: Math.max(0, Number(resumeData.scanned || 0) || 0),
+    eligible: Math.max(0, Number(resumeData.eligible || 0) || 0)
+  };
+  const isResume = !!resumeData.resume;
   await patchState({
-    ...DEFAULT_STATE,
+    ...(isResume ? {} : DEFAULT_STATE),
     running: true,
+    paused: false,
+    stopped: false,
     status: "running",
-    message: "实时打招呼中",
+    message: isResume ? `继续打招呼中：成功 ${base.success}/${limit}` : "实时打招呼中",
     total: limit,
-    logs: []
+    done: base.done,
+    success: base.success,
+    failed: base.failed,
+    pending: base.pending,
+    targetJob,
+    ...(isResume ? {} : { logs: [] })
   });
-  await appendLog(`开始实时筛选并打招呼 ${limit} 个候选人`);
+  await appendLog(isResume
+    ? `继续实时筛选并打招呼：目标 ${limit}，已成功 ${base.success}，剩余 ${Math.max(0, limit - base.success)}`
+    : `开始实时筛选并打招呼 ${limit} 个候选人`);
   await appendLog(`扩展版本 ${EXT_VERSION}`);
+  if (targetJob && targetJob.city) {
+    await appendLog(`目标岗位城市: ${targetJob.city}${targetJob.title ? ` | ${targetJob.title}` : ""}${targetJob.jobId ? ` | ${targetJob.jobId}` : ""}`);
+  }
 
   const tab = await getActiveBossTab();
   if (!tab || tab.id == null) {
@@ -263,16 +351,43 @@ async function runLiveRecommend(rawLimit) {
     return { ok: false, error: "no_boss_tab" };
   }
 
-  const aggregate = { success: 0, failed: 0, pending: 0, done: 0, scanned: 0, eligible: 0 };
+  if (targetJob && (targetJob.jobId || targetJob.city || targetJob.title)) {
+    const switched = await ensureRecommendJobSelected(tab.id, targetJob, { reason: "start" });
+    if (!switched.ok) {
+      await blockRun(switched.reason || "未能切换到目标岗位");
+      return { ok: false, blocked: true, reason: switched.reason || "switch_job_failed" };
+    }
+    if (stopRequested || pauseRequested) {
+      return pauseRequested
+        ? pauseLiveState(limit, targetJob, base)
+        : stopLiveState(base);
+    }
+  }
+
+  const aggregate = { ...base };
   const processedKeys = new Set();
   let refreshes = 0;
   let noProgressRefreshes = 0;
   let lastValue = null;
 
   for (let batch = 1; aggregate.success < limit; batch += 1) {
-    if (stopRequested) {
-      await patchState({ running: false, stopped: true, status: "stopped", message: "已停止", currentName: "" });
-      return { ok: true, stopped: true, ...aggregate };
+    if (stopRequested || pauseRequested) {
+      return pauseRequested
+        ? pauseLiveState(limit, targetJob, aggregate)
+        : stopLiveState(aggregate);
+    }
+
+    if (targetJob && (targetJob.jobId || targetJob.city || targetJob.title)) {
+      const switched = await ensureRecommendJobSelected(tab.id, targetJob, { reason: `batch-${batch}` });
+      if (!switched.ok) {
+        await blockRun(switched.reason || "目标岗位校验失败");
+        return { ok: false, blocked: true, reason: switched.reason || "switch_job_failed", ...aggregate };
+      }
+      if (stopRequested || pauseRequested) {
+        return pauseRequested
+          ? pauseLiveState(limit, targetJob, aggregate)
+          : stopLiveState(aggregate);
+      }
     }
 
     const remaining = limit - aggregate.success;
@@ -281,30 +396,16 @@ async function runLiveRecommend(rawLimit) {
       remaining,
       totalTarget: limit,
       aggregate,
-      processedKeys
+      processedKeys,
+      targetJob
     });
     lastValue = value;
 
     if (value.stopped) {
-      aggregate.success += value.success || 0;
-      aggregate.failed += value.failed || 0;
-      aggregate.pending += value.pending || 0;
-      aggregate.done += value.done || 0;
-      aggregate.scanned += value.scanned || 0;
-      aggregate.eligible += value.eligible || 0;
-      await patchState({
-        running: false,
-        stopped: true,
-        status: "stopped",
-        message: "已停止",
-        done: aggregate.done,
-        success: aggregate.success,
-        failed: aggregate.failed,
-        pending: aggregate.pending,
-        currentName: ""
-      });
-      await appendLog("实时队列已停止");
-      return { ok: true, stopped: true, ...aggregate };
+      addAggregateDelta(aggregate, value);
+      return pauseRequested
+        ? pauseLiveState(limit, targetJob, aggregate)
+        : stopLiveState(aggregate);
     }
 
     if (!value.liveMode) {
@@ -320,12 +421,7 @@ async function runLiveRecommend(rawLimit) {
       return { ok: false, blocked: true, reason: value.reason, ...aggregate };
     }
 
-    aggregate.success += value.success || 0;
-    aggregate.failed += value.failed || 0;
-    aggregate.pending += value.pending || 0;
-    aggregate.done += value.done || 0;
-    aggregate.scanned += value.scanned || 0;
-    aggregate.eligible += value.eligible || 0;
+    addAggregateDelta(aggregate, value);
     for (const key of value.processedKeys || []) {
       processedKeys.add(key);
       if (processedKeys.size > 6000) {
@@ -342,6 +438,11 @@ async function runLiveRecommend(rawLimit) {
       currentName: ""
     });
 
+    if (stopRequested || pauseRequested) {
+      return pauseRequested
+        ? pauseLiveState(limit, targetJob, aggregate)
+        : stopLiveState(aggregate);
+    }
     if (aggregate.success >= limit) break;
     if (!value.needsRefresh) break;
 
@@ -362,11 +463,30 @@ async function runLiveRecommend(rawLimit) {
     try {
       await reloadTabAndWait(tab.id, 30000);
       if (stopRequested) {
-        await patchState({ running: false, stopped: true, status: "stopped", message: "已停止", currentName: "" });
-        await appendLog("实时队列已停止");
-        return { ok: true, stopped: true, ...aggregate };
+        return stopLiveState(aggregate);
+      }
+      if (pauseRequested) {
+        return pauseLiveState(limit, targetJob, aggregate);
       }
       await delay(2200 + Math.floor(Math.random() * 1200));
+      if (stopRequested) {
+        return stopLiveState(aggregate);
+      }
+      if (pauseRequested) {
+        return pauseLiveState(limit, targetJob, aggregate);
+      }
+      if (targetJob && (targetJob.jobId || targetJob.city || targetJob.title)) {
+        const switched = await ensureRecommendJobSelected(tab.id, targetJob, { reason: `refresh-${refreshes}` });
+        if (!switched.ok) {
+          await blockRun(switched.reason || "刷新后未能切回目标岗位");
+          return { ok: false, blocked: true, reason: switched.reason || "switch_job_after_refresh_failed", ...aggregate };
+        }
+        if (stopRequested || pauseRequested) {
+          return pauseRequested
+            ? pauseLiveState(limit, targetJob, aggregate)
+            : stopLiveState(aggregate);
+        }
+      }
     } catch (error) {
       await appendLog(`刷新推荐页失败: ${error && error.message ? error.message : String(error)}`);
       break;
@@ -379,6 +499,8 @@ async function runLiveRecommend(rawLimit) {
   const done = aggregate.done;
   await patchState({
     running: false,
+    paused: false,
+    stopped: false,
     status: success > 0 ? "done" : "blocked",
     blocked: success === 0,
     message: `实时打招呼完成：成功 ${success}，待核验 ${pending}，失败 ${failed}`,
@@ -533,7 +655,8 @@ async function executeLiveRecommendBatch(tabId, options) {
     basePending: options.aggregate.pending,
     processedKeys: Array.from(options.processedKeys),
     batch: options.batch,
-    filterConfig: LIVE_FILTER_CONFIG
+    filterConfig: LIVE_FILTER_CONFIG,
+    targetJob: options.targetJob || null
   }];
 
   let results = [];
@@ -572,6 +695,247 @@ function normalizeLiveLimit(value) {
   const parsed = text ? Number(text) : DEFAULT_LIVE_LIMIT;
   const count = Number.isFinite(parsed) ? Math.floor(parsed) : DEFAULT_LIVE_LIMIT;
   return Math.max(1, Math.min(MAX_LIVE_LIMIT, count));
+}
+
+async function runWithLicenseGate(work) {
+  const license = await checkLicense({ refresh: true });
+  if (!license.active) {
+    const reason = license.reason || "未激活";
+    await patchState({
+      ...DEFAULT_STATE,
+      status: "blocked",
+      blocked: true,
+      message: `需要激活：${reason}`,
+      logs: [`授权检查失败：${reason}`]
+    });
+    return { ok: false, blocked: true, error: "license_required", reason };
+  }
+  return work();
+}
+
+async function getStateWithLicense() {
+  const state = await getState();
+  const license = await checkLicense({ refresh: false });
+  const refreshState = await getLicenseRefreshState();
+  license.refresh_locked_until = refreshState.nextAllowedAt || 0;
+  return { ...state, runtimeVersion: EXT_VERSION, license };
+}
+
+async function getDeviceId() {
+  const existing = await chrome.storage.local.get(DEVICE_KEY);
+  if (existing && typeof existing[DEVICE_KEY] === "string" && existing[DEVICE_KEY]) {
+    return existing[DEVICE_KEY];
+  }
+  const id = crypto && crypto.randomUUID
+    ? crypto.randomUUID()
+    : `device-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  await chrome.storage.local.set({ [DEVICE_KEY]: id });
+  return id;
+}
+
+async function getStoredLicense() {
+  const data = await chrome.storage.local.get(LICENSE_KEY);
+  return data && data[LICENSE_KEY] && typeof data[LICENSE_KEY] === "object"
+    ? data[LICENSE_KEY]
+    : {};
+}
+
+async function saveLicense(license) {
+  await chrome.storage.local.set({ [LICENSE_KEY]: license || {} });
+  return license || {};
+}
+
+async function activateLicense(licenseKey) {
+  const key = String(licenseKey || "").trim();
+  if (!key) return { active: false, reason: "请先粘贴爱发电订单号" };
+  const deviceId = await getDeviceId();
+  try {
+    const data = await postLicenseApi("/activate", {
+      out_trade_no: key,
+      device_id: deviceId,
+      browser: detectBrowser(),
+      extension_version: EXT_VERSION
+    });
+    if (!data || !data.active) {
+      return saveLicense({
+        active: false,
+        reason: normalizeLicenseReason(data && data.reason ? data.reason : data && data.error ? data.error : "激活失败"),
+        checked_at: Date.now()
+      });
+    }
+    return saveLicense({
+      active: true,
+      license_key: data.license_key || key,
+      order_no: data.order_no || key,
+      plan: data.plan || "",
+      expires_at: data.expires_at || "",
+      token: data.token || "",
+      features: data.features || [],
+      checked_at: Date.now()
+    });
+  } catch (error) {
+    const apiReason = error && error.apiReason ? normalizeLicenseReason(error.apiReason) : "";
+    return saveLicense({
+      ...(await getStoredLicense()),
+      active: false,
+      reason: apiReason || `授权服务器不可达：${error && error.message ? error.message : String(error)}`,
+      checked_at: Date.now()
+    });
+  }
+}
+
+async function checkLicense(options = {}) {
+  const stored = await getStoredLicense();
+  if (!options.refresh) return normalizeStoredLicense(stored);
+
+  const deviceId = await getDeviceId();
+  try {
+    const data = await postLicenseApi("/entitlement", {
+      device_id: deviceId,
+      token: stored.token || ""
+    });
+    if (!data || !data.active) {
+      return saveLicense({
+        active: false,
+        reason: normalizeLicenseReason(data && data.reason ? data.reason : data && data.error ? data.error : "未激活"),
+        checked_at: Date.now()
+      });
+    }
+    return saveLicense({
+      active: true,
+      license_key: data.license_key || stored.license_key || "",
+      plan: data.plan || stored.plan || "",
+      expires_at: data.expires_at || stored.expires_at || "",
+      token: data.token || stored.token || "",
+      features: data.features || stored.features || [],
+      checked_at: Date.now()
+    });
+  } catch (error) {
+    const apiReason = error && error.apiReason ? normalizeLicenseReason(error.apiReason) : "";
+    return saveLicense({
+      ...stored,
+      active: false,
+      reason: apiReason || `授权服务器不可达：${error && error.message ? error.message : String(error)}`,
+      checked_at: Date.now()
+    });
+  }
+}
+
+async function manualRefreshLicense() {
+  const refreshState = await getLicenseRefreshState();
+  const now = Date.now();
+  if (refreshState.nextAllowedAt && refreshState.nextAllowedAt > now) {
+    const stored = normalizeStoredLicense(await getStoredLicense());
+    const remainingText = formatDurationText(refreshState.nextAllowedAt - now);
+    return {
+      ...stored,
+      reason: stored.active
+        ? stored.reason || ""
+        : `重新检测过于频繁，请 ${remainingText}后再试`,
+      refresh_locked_until: refreshState.nextAllowedAt
+    };
+  }
+
+  const license = await checkLicense({ refresh: true });
+  const nextAttemptCount = Math.max(0, Number(refreshState.attemptCount || 0) || 0) + 1;
+  const cooldownMs = nextLicenseRefreshCooldownMs(nextAttemptCount);
+  const nextAllowedAt = Date.now() + cooldownMs;
+  await chrome.storage.local.set({ [LICENSE_REFRESH_KEY]: { nextAllowedAt, attemptCount: nextAttemptCount } });
+  return { ...license, refresh_locked_until: nextAllowedAt, refresh_attempt_count: nextAttemptCount };
+}
+
+async function getLicenseRefreshState() {
+  const data = await chrome.storage.local.get(LICENSE_REFRESH_KEY);
+  const value = data && data[LICENSE_REFRESH_KEY] && typeof data[LICENSE_REFRESH_KEY] === "object"
+    ? data[LICENSE_REFRESH_KEY]
+    : {};
+  let nextAllowedAt = Number(value.nextAllowedAt || 0) || 0;
+  const attemptCount = Math.max(0, Number(value.attemptCount || 0) || 0);
+  const legacyTooLong = nextAllowedAt > Date.now() + LICENSE_REFRESH_COOLDOWN_STEPS_MS[0]
+    && !Object.prototype.hasOwnProperty.call(value, "attemptCount");
+  if (legacyTooLong) {
+    nextAllowedAt = Date.now() + LICENSE_REFRESH_COOLDOWN_STEPS_MS[0];
+    await chrome.storage.local.set({ [LICENSE_REFRESH_KEY]: { nextAllowedAt, attemptCount: 1 } });
+    return { nextAllowedAt, attemptCount: 1 };
+  }
+  return { nextAllowedAt, attemptCount };
+}
+
+function nextLicenseRefreshCooldownMs(attemptCount) {
+  const index = Math.max(0, Math.min(LICENSE_REFRESH_COOLDOWN_STEPS_MS.length - 1, Number(attemptCount || 1) - 1));
+  return LICENSE_REFRESH_COOLDOWN_STEPS_MS[index];
+}
+
+function formatDurationText(ms) {
+  const seconds = Math.max(1, Math.ceil(Number(ms || 0) / 1000));
+  if (seconds < 60) return `${seconds} 秒`;
+  const minutes = Math.ceil(seconds / 60);
+  return `${minutes} 分钟`;
+}
+
+function normalizeStoredLicense(license) {
+  if (!license || !license.active) {
+    return {
+      active: false,
+      reason: license && license.reason ? license.reason : "付款后粘贴爱发电订单号激活"
+    };
+  }
+  if (license.expires_at) {
+    const expires = Date.parse(license.expires_at);
+    if (Number.isFinite(expires) && expires <= Date.now()) {
+      return { ...license, active: false, reason: "授权已过期" };
+    }
+  }
+  return license;
+}
+
+async function postLicenseApi(path, body) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
+  try {
+    const resp = await fetch(`${LICENSE_API_BASE}${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body || {}),
+      signal: controller.signal
+    });
+    const data = await resp.json().catch(() => null);
+    if (!resp.ok) {
+      const reason = data && (data.reason || data.error || data.message);
+      const error = new Error(reason || `HTTP ${resp.status}`);
+      error.apiReason = reason || "";
+      error.httpStatus = resp.status;
+      throw error;
+    }
+    return data;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function normalizeLicenseReason(reason) {
+  const text = String(reason || "");
+  const map = {
+    license_not_found: "授权不存在",
+    license_inactive: "授权未启用",
+    license_expired: "授权已过期",
+    order_not_found: "未收到这笔爱发电订单，请确认付款成功或稍后再试",
+    order_not_paid: "订单尚未支付成功",
+    invalid_order_no: "订单号格式不正确",
+    order_already_activated_on_other_device: "这笔订单已绑定其他设备",
+    device_limit_reached: "授权已绑定其他设备",
+    missing_device_id: "缺少设备码",
+    missing_order_no_or_device_id: "缺少订单号或设备码",
+    missing_license_key_or_device_id: "缺少订单号或设备码"
+  };
+  return map[text] || text || "未激活";
+}
+
+function detectBrowser() {
+  const ua = navigator.userAgent || "";
+  if (/Edg\//.test(ua)) return "edge";
+  if (/Chrome\//.test(ua)) return "chrome";
+  return "chromium";
 }
 
 async function getTabFrames(tabId) {
@@ -629,6 +993,2113 @@ function liveFrameProbe() {
     textLength: body ? (body.innerText || "").length : 0,
     cardLike: document.querySelectorAll("li,[class*='card'],[class*='geek'],[class*='recommend']").length
   };
+}
+
+async function collectRecommendJobsInPage() {
+  const jobs = [];
+  const dropdownOpenDebug = [];
+  const currentJob = currentJobFromTopDropdown();
+  try {
+    const apiJobs = await fetchRecommendJobsFromApi();
+    if (apiJobs.length) {
+      jobs.push(...apiJobs);
+      dropdownOpenDebug.push(`api jobs=${apiJobs.length}`);
+    } else {
+      dropdownOpenDebug.push("api jobs=0");
+    }
+  } catch (error) {
+    dropdownOpenDebug.push(`api error=${String(error && error.message ? error.message : error).slice(0, 120)}`);
+  }
+  let dropdownOpened = false;
+  try {
+    dropdownOpened = await openTopJobDropdown();
+    if (dropdownOpened) {
+      await sleep(650);
+      jobs.push(...collectJobsFromOpenJobDropdown());
+    }
+    if (!jobs.length && isTopJobDropdownVisible()) {
+      dropdownOpened = true;
+      jobs.push(...collectJobsFromOpenJobDropdown());
+    }
+  } catch (_) {}
+  if (jobs.length && currentJob) jobs.unshift(currentJob);
+  const dropdownClickTarget = topJobDropdownClickTarget();
+  const dedupedJobs = dedupeJobChoices(jobs).slice(0, 120);
+  return {
+    ok: dedupedJobs.length > 0,
+    url: location.href,
+    isRecommendFrame: location.pathname.includes("/web/frame/recommend"),
+    dropdownOpened,
+    currentJob,
+    dropdownClickTarget,
+    panelDebug: dropdownPanelDebug(),
+    dropdownOpenDebug,
+    panelJobs: collectPanelJobsForReturn(),
+    jobs: dedupedJobs
+  };
+
+  function topJobDropdownClickTarget() {
+    const trigger = findTopJobDropdownTrigger();
+    if (!trigger) return null;
+    const rect = trigger.getBoundingClientRect();
+    const x = rect.left + rect.width / 2;
+    const y = rect.top + rect.height / 2;
+    return {
+      x: Math.round(x),
+      y: Math.round(y),
+      rect: {
+        left: Math.round(rect.left),
+        top: Math.round(rect.top),
+        width: Math.round(rect.width),
+        height: Math.round(rect.height)
+      },
+      text: cleanJobText(elementLabel(trigger)).slice(0, 120)
+    };
+  }
+
+  async function fetchRecommendJobsFromApi() {
+    const endpoints = [
+      "/wapi/zprecruit/position/list?page=1&pageSize=100&status=1",
+      "/wapi/zprecruit/position/list?page=1&pageSize=100",
+      "/wapi/zprecruit/job/list?page=1&pageSize=100",
+      "/wapi/zprecruit/chat/job/list?page=1&pageSize=100",
+      "/wapi/zprecruit/recruit/job/list?page=1&pageSize=100"
+    ];
+    for (const endpoint of endpoints) {
+      try {
+        const resp = await fetch(endpoint, {
+          credentials: "include",
+          headers: {
+            "Accept": "application/json, text/plain, */*",
+            "X-Requested-With": "XMLHttpRequest",
+            "Referer": location.href
+          }
+        });
+        const raw = await resp.text();
+        let data = null;
+        try { data = JSON.parse(raw); } catch (_) {}
+        const parsed = parseJobsFromAny(data);
+        if (parsed.length) return parsed.map((job) => ({ ...job, source: endpoint }));
+      } catch (_) {}
+    }
+    return [];
+  }
+
+  async function openTopJobDropdown() {
+    if (isTopJobDropdownVisible()) return true;
+    const trigger = findTopJobDropdownTrigger();
+    if (trigger) {
+      dropdownOpenDebug.push(`trigger ${elementDebug(trigger)}`);
+      await clickDropdownTriggerElement(trigger, (text) => dropdownOpenDebug.push(text), isTopJobDropdownVisible);
+      dropdownOpenDebug.push(`trigger result=${isTopJobDropdownVisible() ? 1 : 0}`);
+      if (isTopJobDropdownVisible()) return true;
+      await forceOpenVueJobDropdown(trigger, (text) => dropdownOpenDebug.push(text), isTopJobDropdownVisible);
+      dropdownOpenDebug.push(`force-trigger result=${isTopJobDropdownVisible() ? 1 : 0}`);
+      if (isTopJobDropdownVisible()) return true;
+    }
+    return clickTopJobDropdownFallback();
+  }
+
+  function isTopJobDropdownVisible() {
+    return findJobDropdownPanels().length > 0;
+  }
+
+  async function clickTopJobDropdownFallback() {
+    const nav = findRecommendNavRow();
+    dropdownOpenDebug.push(`nav ${nav ? `centerY=${Math.round(nav.centerY)} right=${Math.round(nav.right)} words=${Array.from(nav.words || []).join("/")}` : "not_found"}`);
+    const y = nav ? Math.round(nav.centerY) : (location.pathname.includes("/web/frame/recommend") ? 42 : 108);
+    const basePoints = [0.52, 0.58, 0.64, 0.70, 0.76, 0.82].map((ratio) => Math.round(window.innerWidth * ratio));
+    const navPoints = nav ? [nav.right + 180, nav.right + 260, nav.right + 360, nav.right + 480].map((x) => Math.round(x)) : [];
+    const points = Array.from(new Set([...basePoints, ...navPoints]
+      .filter((x) => x > 0 && x < window.innerWidth - 12)));
+    for (const x of points) {
+      const el = clickableAncestorAtPoint(x, y);
+      dropdownOpenDebug.push(`point ${x},${y} => ${el ? elementDebug(el) : "none"}`);
+      if (!el) continue;
+      clickElement(el);
+      await sleep(220);
+      dropdownOpenDebug.push(`point ${x},${y} result=${isTopJobDropdownVisible() ? 1 : 0}`);
+      if (isTopJobDropdownVisible()) return true;
+    }
+    return false;
+  }
+
+  function elementDebug(el) {
+    if (!el) return "none";
+    const rect = el.getBoundingClientRect();
+    const text = cleanJobText(elementLabel(el)).slice(0, 60);
+    const cls = String(el.className || "").slice(0, 80);
+    const role = el.getAttribute && String(el.getAttribute("role") || "");
+    return `<${String(el.tagName || "").toLowerCase()}> text="${text}" role="${role}" class="${cls}" rect=${Math.round(rect.left)},${Math.round(rect.top)},${Math.round(rect.width)}x${Math.round(rect.height)}`;
+  }
+
+  async function clickDropdownTriggerElement(el, debug, isOpen) {
+    const rect = el.getBoundingClientRect();
+    const points = [
+      [rect.left + rect.width * 0.18, rect.top + rect.height / 2],
+      [rect.left + rect.width * 0.50, rect.top + rect.height / 2],
+      [rect.left + rect.width * 0.84, rect.top + rect.height / 2],
+      [rect.right - 14, rect.top + rect.height / 2]
+    ];
+    for (const [x, y] of points) {
+      const rawTarget = document.elementFromPoint(Math.round(x), Math.round(y));
+      const target = clickableAncestorAtPoint(Math.round(x), Math.round(y)) || rawTarget || el;
+      debug && debug(`trigger-point ${Math.round(x)},${Math.round(y)} => raw ${elementDebug(rawTarget)} target ${elementDebug(target)}`);
+      clickElementAt(rawTarget || target, x, y);
+      if (target && target !== rawTarget) clickElementAt(target, x, y);
+      if (el && el !== target) clickElementAt(el, x, y);
+      clickElementAt(el, x, y);
+      triggerKeyboardOpen(el, x, y);
+      await sleep(420);
+      debug && debug(`trigger-point ${Math.round(x)},${Math.round(y)} result=${isOpen() ? 1 : 0}`);
+      if (isOpen()) return true;
+    }
+    return false;
+  }
+
+  async function forceOpenVueJobDropdown(trigger, debug, isOpen) {
+    const root = trigger && trigger.closest
+      ? (trigger.closest(".job-selecter-wrap,.ui-dropmenu,[class*='job-selecter'],[class*='dropmenu']") || trigger)
+      : trigger;
+    const label = root && root.querySelector
+      ? (root.querySelector(".ui-dropmenu-label,[class*='label']") || root)
+      : root;
+    const arrow = root && root.querySelector
+      ? (root.querySelector(".ui-dropmenu-drop-arrow,[class*='arrow'],svg,i") || null)
+      : null;
+    const targets = [label, root, arrow, trigger].filter(Boolean);
+    for (const target of targets) {
+      const rect = target.getBoundingClientRect();
+      if (!rect.width || !rect.height) continue;
+      const points = [
+        [rect.left + Math.min(rect.width * 0.5, rect.width - 8), rect.top + rect.height / 2],
+        [rect.right - 10, rect.top + rect.height / 2]
+      ];
+      for (const [x, y] of points) {
+        debug && debug(`force ${Math.round(x)},${Math.round(y)} => ${elementDebug(target)}`);
+        for (const type of ["pointerover", "pointerenter", "pointermove", "pointerdown", "mousedown", "pointerup", "mouseup", "click"]) {
+          const EventCtor = type.startsWith("pointer") && typeof PointerEvent === "function" ? PointerEvent : MouseEvent;
+          try {
+            target.dispatchEvent(new EventCtor(type, {
+              bubbles: true,
+              cancelable: true,
+              composed: true,
+              view: window,
+              clientX: x,
+              clientY: y,
+              pointerId: 1,
+              pointerType: "mouse",
+              isPrimary: true,
+              button: 0,
+              buttons: /down/.test(type) ? 1 : 0
+            }));
+          } catch (_) {}
+        }
+        try { if (typeof target.click === "function") target.click(); } catch (_) {}
+        triggerKeyboardOpen(target, x, y);
+        await sleep(520);
+        debug && debug(`force result=${isOpen() ? 1 : 0}`);
+        if (isOpen()) return true;
+      }
+    }
+    return false;
+  }
+
+  function clickableAncestorAtPoint(x, y) {
+    let el = document.elementFromPoint(x, y);
+    for (let depth = 0; el && depth < 6; depth += 1, el = el.parentElement) {
+      const cls = String(el.className || "");
+      const role = el.getAttribute && String(el.getAttribute("role") || "");
+      if (/^(BUTTON|A)$/i.test(el.tagName || "") || role === "button" || /select|job|position|dropdown|current|filter/.test(cls)) return el;
+    }
+    return document.elementFromPoint(x, y);
+  }
+
+  function triggerKeyboardOpen(el, x, y) {
+    if (!el) return;
+    if (!el.hasAttribute("tabindex")) {
+      try { el.setAttribute("tabindex", "0"); } catch (_) {}
+    }
+    if (typeof el.focus === "function") {
+      try { el.focus({ preventScroll: true }); } catch (_) { try { el.focus(); } catch (_) {} }
+    }
+    for (const type of ["mouseenter", "mouseover", "focus", "focusin"]) {
+      const EventCtor = type.startsWith("mouse") ? MouseEvent : FocusEvent;
+      try {
+        el.dispatchEvent(new EventCtor(type, {
+          bubbles: true,
+          cancelable: true,
+          view: window,
+          clientX: x,
+          clientY: y
+        }));
+      } catch (_) {}
+    }
+    for (const key of ["Enter", " ", "ArrowDown"]) {
+      for (const type of ["keydown", "keyup"]) {
+        el.dispatchEvent(new KeyboardEvent(type, {
+          bubbles: true,
+          cancelable: true,
+          key,
+          code: key === " " ? "Space" : key,
+          keyCode: key === "Enter" ? 13 : key === " " ? 32 : 40,
+          which: key === "Enter" ? 13 : key === " " ? 32 : 40
+        }));
+      }
+    }
+  }
+
+  function findTopJobDropdownTrigger() {
+    const nav = findRecommendNavRow();
+    const structural = nav ? findJobDropdownTriggerBesideNav(nav) : null;
+    if (structural) return structural;
+    const inRecommendFrame = location.pathname.includes("/web/frame/recommend");
+    const topMin = inRecommendFrame ? 0 : 65;
+    const topMax = inRecommendFrame ? 78 : 160;
+    const nodes = Array.from(document.querySelectorAll("button,a,span,div,[role='button'],[class*='select'],[class*='job'],[class*='position']"))
+      .filter(isVisibleLoose)
+      .map((el) => ({ el, text: cleanJobText(elementLabel(el)), rect: el.getBoundingClientRect() }))
+      .filter((item) => {
+        if (item.rect.top < topMin || item.rect.top > topMax) return false;
+        if (item.rect.left < window.innerWidth * 0.42 || item.rect.width < 280 || item.rect.width > 860) return false;
+        if (item.rect.height < 28 || item.rect.height > 80) return false;
+        if (!item.text || item.text.length < 8 || item.text.length > 180) return false;
+        if (/推荐牛人|精选|最新|筛选|城市|请输入职位名称|调整顺序|职位管理|牛人管理|客服|权益/.test(item.text)) return false;
+        return scoreTopJobTrigger(item) >= 45;
+      });
+    nodes.sort((a, b) => scoreTopJobTrigger(b) - scoreTopJobTrigger(a));
+    return nodes[0] ? nodes[0].el : null;
+  }
+
+  function findRecommendNavRow() {
+    const nodes = Array.from(document.querySelectorAll("button,a,span,div,li"))
+      .filter(isVisibleLoose)
+      .map((el) => ({ el, text: cleanJobText(elementLabel(el)), rect: el.getBoundingClientRect() }))
+      .filter((item) => /推荐|精选|最新/.test(item.text)
+        && item.text.length <= 12
+        && item.rect.left < window.innerWidth * 0.5
+        && item.rect.width <= 120);
+    const groups = [];
+    for (const item of nodes) {
+      const centerY = item.rect.top + item.rect.height / 2;
+      let group = groups.find((entry) => Math.abs(entry.centerY - centerY) < 12);
+      if (!group) {
+        group = { centerY, left: item.rect.left, right: item.rect.right, words: new Set(), count: 0 };
+        groups.push(group);
+      }
+      group.left = Math.min(group.left, item.rect.left);
+      group.right = Math.max(group.right, item.rect.right);
+      group.count += 1;
+      if (item.text.includes("推荐")) group.words.add("推荐");
+      if (item.text.includes("精选")) group.words.add("精选");
+      if (item.text.includes("最新")) group.words.add("最新");
+    }
+    groups.sort((a, b) => (b.words.size * 10 + b.count) - (a.words.size * 10 + a.count));
+    return groups.find((group) => group.words.size >= 2) || groups[0] || null;
+  }
+
+  function findJobDropdownTriggerBesideNav(nav) {
+    const nodes = Array.from(document.querySelectorAll("button,a,span,div,[role='button'],[class*='select'],[class*='job'],[class*='position']"))
+      .filter(isVisibleLoose)
+      .map((el) => ({ el, text: cleanJobText(elementLabel(el)), rect: el.getBoundingClientRect() }))
+      .filter((item) => {
+        const centerY = item.rect.top + item.rect.height / 2;
+        if (Math.abs(centerY - nav.centerY) > 24) return false;
+        if (item.rect.left <= nav.right + 20) return false;
+        if (item.rect.width < 160 || item.rect.width > 900 || item.rect.height < 20 || item.rect.height > 90) return false;
+        if (!item.text || item.text.length < 6 || item.text.length > 220) return false;
+        if (/推荐|精选|最新|筛选|城市|职位管理|牛人管理|请输入职位名称|调整顺序|权益/.test(item.text)) return false;
+        return hasSalaryText(item.text) || /[_｜|]\s*[一-龥]{2,8}(?:市)?/.test(item.text) || /[一-龥]{8,}/.test(item.text);
+      });
+    nodes.sort((a, b) => {
+      const score = (item) => {
+        let value = 0;
+        if (hasSalaryText(item.text)) value += 50;
+        if (/[_｜|]\s*[一-龥]{2,8}(?:市)?/.test(item.text)) value += 25;
+        value += Math.min(30, item.rect.width / 20);
+        value -= Math.abs((item.rect.top + item.rect.height / 2) - nav.centerY);
+        return value;
+      };
+      return score(b) - score(a);
+    });
+    return nodes[0] ? nodes[0].el : null;
+  }
+
+  function scoreTopJobTrigger(item) {
+    let score = 0;
+    const text = item.text;
+    const rect = item.rect;
+    if (rect.top >= 76 && rect.top <= 140) score += 30;
+    if (rect.left >= window.innerWidth * 0.45) score += 35;
+    if (rect.width >= 420 && rect.width <= 760) score += 25;
+    if (hasSalaryText(text)) score += 45;
+    if (/[_｜|]\s*[一-龥]{2,8}(?:市)?(?:\s|$)/.test(text)) score += 20;
+    if (/[一-龥]{6,}/.test(text)) score += 10;
+    if (/[_｜|]/.test(text)) score += 10;
+    return score;
+  }
+
+  function collectJobsFromOpenJobDropdown() {
+    const panels = findJobDropdownPanels();
+    const out = [];
+    for (const panel of panels) {
+      const items = collectJobDropdownItems(panel);
+      out.push(...items);
+      out.push(...collectJobDropdownLines(panel));
+      out.push(...collectJobDropdownTextFallback(panel));
+    }
+    return out;
+  }
+
+  function findJobDropdownPanels() {
+    const inRecommendFrame = location.pathname.includes("/web/frame/recommend");
+    const topMin = inRecommendFrame ? 28 : 80;
+    const topMax = inRecommendFrame ? 260 : 360;
+    const nodes = Array.from(document.querySelectorAll("div,ul,section,[role='listbox'],[class*='dropdown'],[class*='select'],[class*='popover'],[class*='popper'],[class*='menu']"))
+      .filter(isVisibleLoose)
+      .map((el) => ({ el, text: cleanJobText(el.innerText || el.textContent || ""), rect: el.getBoundingClientRect() }))
+      .filter((item) => {
+        const { rect, text } = item;
+        if (rect.top < topMin || rect.top > topMax || rect.left < 260 || rect.width < 220 || rect.width > 980) return false;
+        if (rect.height < 50 || rect.height > 760) return false;
+        if (!text || text.length < 20) return false;
+        if (/请输入职位名称|调整顺序/.test(text)) return true;
+        if (item.rect.top <= topMin + 40 && (text.match(salaryPattern()) || []).length >= 2) return true;
+        return false;
+      });
+    nodes.sort((a, b) => {
+      const score = (item) => {
+        let value = 0;
+        if (/请输入职位名称/.test(item.text)) value += 40;
+        if (/调整顺序/.test(item.text)) value += 25;
+        value += Math.min(50, (item.text.match(salaryPattern()) || []).length * 12);
+        value -= Math.abs(item.rect.top - 180) / 20;
+        return value;
+      };
+      return score(b) - score(a);
+    });
+    return nodes.slice(0, 3).map((item) => item.el);
+  }
+
+  function dropdownPanelDebug() {
+    return findJobDropdownPanels().slice(0, 2).map((panel) => {
+      const rect = panel.getBoundingClientRect();
+      const text = cleanJobText(panel.innerText || panel.textContent || "");
+      const rowCount = collectDropdownRows(panel).length;
+      const splitCount = splitJobDropdownText(text).filter(isJobDropdownItemText).length;
+      return `panel rect=${Math.round(rect.left)},${Math.round(rect.top)},${Math.round(rect.width)}x${Math.round(rect.height)} rows=${rowCount} split=${splitCount} text=${text.slice(0, 160)}`;
+    });
+  }
+
+  function collectPanelJobsForReturn() {
+    const out = [];
+    const seen = new Set();
+    for (const panel of findJobDropdownPanels()) {
+      const text = cleanJobText(panel.innerText || panel.textContent || "");
+      for (const line of splitJobDropdownText(text)) {
+        const itemText = cleanJobText(line);
+        if (!isJobDropdownItemText(itemText)) continue;
+        const key = itemText.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const parsed = parseJobDropdownText(itemText);
+        out.push({
+          id: `panel|${itemText}`,
+          jobId: "",
+          city: parsed.city,
+          title: parsed.title,
+          label: itemText.slice(0, 110),
+          source: "dropdown_text"
+        });
+      }
+    }
+    return out.slice(0, 120);
+  }
+
+  function collectJobDropdownItems(panel) {
+    const selectors = "li,div,p,span,a,[role='option'],[class*='item'],[class*='option']";
+    const nodes = Array.from(panel.querySelectorAll(selectors));
+    const out = [];
+    const seen = new Set();
+    const rows = collectDropdownRows(panel);
+    if (rows.length) {
+      for (const row of rows) {
+        const key = row.text.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const parsed = parseJobDropdownText(row.text);
+        out.push(makeJob({
+          jobId: row.jobId,
+          city: parsed.city,
+          title: parsed.title,
+          label: row.text.slice(0, 110),
+          source: "dropdown"
+        }));
+      }
+      return out;
+    }
+    for (const el of nodes) {
+      if (!isVisibleLoose(el)) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 180 || rect.height < 18 || rect.height > 78) continue;
+      const text = cleanJobText(el.innerText || el.textContent || el.getAttribute("title") || el.getAttribute("aria-label") || "");
+      if (!isJobDropdownItemText(text)) continue;
+      const key = text.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const href = el.href || el.getAttribute("href") || "";
+      const jobId = sanitizeJobId(extractJobIdFromElement(el) || extractJobIdFromUrl(href));
+      for (const part of splitJobDropdownText(text)) {
+        if (!isJobDropdownItemText(part)) continue;
+        const parsed = parseJobDropdownText(part);
+        out.push(makeJob({
+          jobId,
+          city: parsed.city,
+          title: parsed.title,
+          label: part.slice(0, 110),
+          source: "dropdown"
+        }));
+      }
+    }
+    return out;
+  }
+
+  function collectDropdownRows(panel) {
+    const panelRect = panel.getBoundingClientRect();
+    const nodes = Array.from(panel.querySelectorAll("li,a,[role='option'],[class*='item'],[class*='option'],div"))
+      .filter(isVisibleLoose)
+      .map((el) => {
+        const rect = el.getBoundingClientRect();
+        const text = cleanJobText(el.innerText || el.textContent || el.getAttribute("title") || el.getAttribute("aria-label") || "");
+        const href = el.href || el.getAttribute("href") || "";
+        return { el, rect, text, href };
+      })
+      .filter((item) => {
+        if (item.rect.width < Math.min(220, panelRect.width * 0.45)) return false;
+        if (item.rect.height < 22 || item.rect.height > 96) return false;
+        if (item.rect.top < panelRect.top - 2 || item.rect.bottom > panelRect.bottom + 2) return false;
+        return isJobDropdownItemText(item.text);
+      });
+    nodes.sort((a, b) => {
+      if (Math.abs(a.rect.top - b.rect.top) > 4) return a.rect.top - b.rect.top;
+      return b.text.length - a.text.length;
+    });
+    const rows = [];
+    for (const item of nodes) {
+      const existing = rows.find((row) => Math.abs(row.rect.top - item.rect.top) < 10);
+      if (existing) {
+        if (item.text.length > existing.text.length) {
+          existing.el = item.el;
+          existing.rect = item.rect;
+          existing.text = item.text;
+          existing.href = item.href;
+        }
+        continue;
+      }
+      rows.push({
+        el: item.el,
+        rect: item.rect,
+        text: item.text,
+        href: item.href,
+        jobId: sanitizeJobId(extractJobIdFromUrl(item.href))
+      });
+    }
+    return rows;
+  }
+
+  function collectJobDropdownLines(panel) {
+    const raw = String(panel.innerText || panel.textContent || "");
+    const lines = splitJobDropdownText(raw)
+      .map((line) => cleanJobText(line))
+      .filter(Boolean);
+    const out = [];
+    const seen = new Set();
+    for (const line of lines) {
+      if (!isJobDropdownItemText(line)) continue;
+      const key = line.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const parsed = parseJobDropdownText(line);
+      out.push(makeJob({
+        jobId: "",
+        city: parsed.city,
+        title: parsed.title,
+        label: line.slice(0, 110),
+        source: "dropdown"
+      }));
+    }
+    return out;
+  }
+
+  function collectJobDropdownTextFallback(panel) {
+    const text = cleanJobText(panel.innerText || panel.textContent || "");
+    const out = [];
+    const seen = new Set();
+    for (const line of splitJobDropdownText(text)) {
+      const itemText = cleanJobText(line);
+      if (!isJobDropdownItemText(itemText)) continue;
+      const key = itemText.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const parsed = parseJobDropdownText(itemText);
+      out.push(makeJob({
+        jobId: "",
+        city: parsed.city,
+        title: parsed.title,
+        label: itemText.slice(0, 110),
+        source: "dropdown_text"
+      }));
+    }
+    return out;
+  }
+
+  function isJobDropdownItemText(text) {
+    const t = cleanJobText(text);
+    if (!t || t.length < 8 || t.length > 220) return false;
+    if (/请输入职位名称|调整顺序|推荐牛人|职位管理|牛人管理|筛选|搜索|权益/.test(t)) return false;
+    if (!hasSalaryText(t)) return false;
+    if ((t.match(salaryPattern()) || []).length > 1) return false;
+    if (/岁|本科|硕士|博士|工作经历|教育经历|优势|刚刚活跃|在线|离职|到岗/.test(t)) return false;
+    return true;
+  }
+
+  function hasSalaryText(text) {
+    return salaryPattern().test(String(text || ""));
+  }
+
+  function salaryPattern() {
+    return /(?:\d{2,6}(?:-\d{2,6})?元\/(?:月|天|时|小时)|(?:^|[\s_｜|])\d+(?:\.\d+)?[Kk](?:-\d+(?:\.\d+)?[Kk]?)?(?:\/(?:月|天|时|小时))?(?=\s|$)|面议)/g;
+  }
+
+  function splitJobDropdownText(raw) {
+    const text = cleanJobText(String(raw || "").replace(/\r/g, "\n"));
+    const salaryMatches = Array.from(text.matchAll(salaryPattern()));
+    const bySalary = [];
+    let start = 0;
+    for (const match of salaryMatches) {
+      const end = match.index + match[0].length;
+      const chunk = cleanJobText(text.slice(start, end)
+        .replace(/^(请输入职位名称|调整顺序)\s*/g, "")
+        .replace(/^[-_｜|·\s]+/g, ""));
+      if (chunk) bySalary.push(chunk);
+      start = end;
+    }
+    if (bySalary.length) return bySalary;
+    const matches = Array.from(text.matchAll(/(?:^|\s)((?:兼职|全职|实习)[\s\S]*?)(?=\s(?:兼职|全职|实习)(?:·|[:：]|【|[一-龥A-Za-z])|\s调整顺序|$)/g))
+      .map((match) => cleanJobText(match[1]))
+      .filter(Boolean);
+    if (matches.length) return matches;
+    return String(raw || "")
+      .replace(/\r/g, "\n")
+      .replace(/调整顺序/g, "\n调整顺序\n")
+      .split(/\n+/)
+      .map((line) => cleanJobText(line))
+      .filter(Boolean);
+  }
+
+  function parseJobDropdownText(text) {
+    let t = cleanJobText(text);
+    const beforeSalary = cleanJobText(t.replace(salaryTailPattern(), ""));
+    const city = cleanCityText(
+      (beforeSalary.match(/[_｜|]\s*([一-龥]{2,8})(?:市)?$/) || ["", ""])[1]
+      || (beforeSalary.match(/\s([一-龥]{2,8})(?:市)?$/) || ["", ""])[1]
+      || extractCityFromText(t)
+    );
+    let title = beforeSalary || t;
+    if (city) {
+      title = title.replace(new RegExp(`[_｜|\\s]*${city}(?:市)?$`), "");
+    }
+    return { city, title: cleanJobText(title) };
+  }
+
+  function salaryTailPattern() {
+    return /(?:\d{2,6}(?:-\d{2,6})?元\/(?:月|天|时|小时)|(?:^|[\s_｜|])\d+(?:\.\d+)?[Kk](?:-\d+(?:\.\d+)?[Kk]?)?(?:\/(?:月|天|时|小时))?(?=\s|$)|面议).*$/;
+  }
+
+  function currentJobFromTopDropdown() {
+    const trigger = findTopJobDropdownTrigger();
+    if (!trigger) return null;
+    const text = cleanJobText(elementLabel(trigger));
+    if (!text) return null;
+    const parsed = parseJobDropdownText(text);
+    return makeJob({ city: parsed.city, title: parsed.title, label: text.slice(0, 110), source: "current" });
+  }
+
+  function parseJobsFromAny(data) {
+    const out = [];
+    const seen = new Set();
+    walk(data, (item) => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return;
+      const title = pick(item, ["positionName", "jobName", "jobTitle", "title", "name", "position"]);
+      const city = pick(item, ["cityName", "areaName", "city", "locationName", "areaDistrict", "districtName", "region"]);
+      const jobId = sanitizeJobId(pick(item, ["encryptJobId", "encryptId", "encrypt_job_id", "encryptIdStr"]))
+        || sanitizeJobId(pick(item, ["jobId", "jobid", "positionId", "id"]));
+      if (!jobId && !title) return;
+      const cleanTitle = cleanJobText(title);
+      const cleanCity = cleanCityText(city) || extractCityFromText(`${city} ${title}`);
+      if (!cleanTitle && !cleanCity) return;
+      const key = `${jobId || ""}|${cleanCity}|${cleanTitle}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push(makeJob({ jobId, city: cleanCity, title: cleanTitle, source: "api" }));
+    });
+    return out;
+  }
+
+  function walk(value, visit, depth = 0) {
+    if (depth > 6 || value == null) return;
+    if (Array.isArray(value)) {
+      value.slice(0, 300).forEach((item) => walk(item, visit, depth + 1));
+      return;
+    }
+    if (typeof value !== "object") return;
+    visit(value);
+    Object.keys(value).slice(0, 80).forEach((key) => walk(value[key], visit, depth + 1));
+  }
+
+  function collectJobsFromDom() {
+    const out = [];
+    const selectors = [
+      "a[href*='jobid=']",
+      "a[href*='jobId=']",
+      "[data-jobid]",
+      "[data-job-id]",
+      "[data-job]",
+      "[class*='job']",
+      "[class*='position']",
+      "[class*='select'] li",
+      "[class*='dropdown'] li",
+      "[role='option']",
+      "li",
+      "button",
+      "a"
+    ];
+    const nodes = Array.from(new Set(selectors.flatMap((selector) => Array.from(document.querySelectorAll(selector)))));
+    for (const el of nodes) {
+      if (!isVisibleLoose(el)) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 32 || rect.height < 14) continue;
+      if (rect.top > Math.max(window.innerHeight + 260, 1100) || rect.bottom < -80) continue;
+      const text = cleanJobText(el.innerText || el.textContent || "");
+      const meta = `${text} ${String(el.getAttribute("title") || "")} ${String(el.getAttribute("aria-label") || "")} ${String(el.className || "")}`;
+      if (!looksLikeJobText(meta)) continue;
+      if (/推荐牛人|职位管理|牛人管理|沟通|互动|搜索|筛选|登录|客服|权益|全部职位|发布职位|刷新/.test(text) && text.length < 18) continue;
+      const href = el.href || el.getAttribute("href") || "";
+      const jobId = sanitizeJobId(extractJobIdFromElement(el) || extractJobIdFromUrl(href));
+      const city = cleanCityText(extractCityFromText(text));
+      const title = extractTitleFromJobText(text, city);
+      if (!jobId && !city && !title) continue;
+      out.push(makeJob({ jobId, city, title, label: text.slice(0, 80), source: "dom" }));
+    }
+    return out;
+  }
+
+  function currentJobFromUrlAndText() {
+    const jobId = sanitizeJobId(extractJobIdFromUrl(location.href));
+    const text = cleanJobText(document.body ? document.body.innerText || "" : "");
+    const lines = text.split(/\s+/).filter(Boolean).slice(0, 80);
+    const joined = lines.join(" ");
+    const city = extractCityFromText(joined);
+    let title = "";
+    for (const line of lines) {
+      if (/兼职|全职|教师|老师|助教|英语|绘本|课程|客服|销售|运营|岗位|职位/.test(line) && !/职位管理|推荐牛人|牛人管理|招聘规范|账号权益/.test(line)) {
+        title = extractTitleFromJobText(line, city);
+        if (title) break;
+      }
+    }
+    if (!jobId && !city && !title) return null;
+    return makeJob({ jobId, city: cleanCityText(city), title, source: "current" });
+  }
+
+  function makeJob(job) {
+    const city = cleanCityText(job.city || "");
+    const title = cleanJobText(job.title || "");
+    const jobId = String(job.jobId || "").trim();
+    const label = cleanJobText(job.label || [city, title].filter(Boolean).join(" | ") || jobId);
+    return {
+      id: jobId || `${city}|${title}|${label}`,
+      jobId,
+      city,
+      title,
+      label,
+      source: job.source || ""
+    };
+  }
+
+  function dedupeJobChoices(items) {
+    const out = [];
+    const seen = new Set();
+    for (const raw of items || []) {
+      if (!raw) continue;
+      const job = makeJob(raw);
+      if (!job.jobId && !job.city && !job.title && !job.label) continue;
+      const key = (job.jobId && raw.source !== "dropdown" && raw.source !== "dropdown_text" ? `id:${job.jobId}` : `txt:${job.label || `${job.city}|${job.title}`}`).toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(job);
+    }
+    return out.sort((a, b) => `${a.city}${a.title}${a.label}`.localeCompare(`${b.city}${b.title}${b.label}`, "zh-Hans-CN"));
+  }
+
+  function pick(item, keys) {
+    for (const key of keys) {
+      const value = item && item[key];
+      if (value != null && String(value).trim()) return String(value).trim();
+    }
+    return "";
+  }
+
+  function extractJobIdFromElement(el) {
+    const attrs = ["data-jobid", "data-job-id", "data-job", "data-id", "jobid", "jobId"];
+    for (const attr of attrs) {
+      const value = el.getAttribute && el.getAttribute(attr);
+      if (value && sanitizeJobId(value)) return sanitizeJobId(value);
+    }
+    return "";
+  }
+
+  function extractJobIdFromUrl(url) {
+    try {
+      const params = new URL(url, location.origin).searchParams;
+      return sanitizeJobId(params.get("jobid") || params.get("jobId") || "");
+    } catch (_) {
+      const match = String(url || "").match(/[?&](?:jobid|jobId)=([^&#]+)/);
+      return match ? sanitizeJobId(decodeURIComponent(match[1])) : "";
+    }
+  }
+
+  function looksLikeJobText(text) {
+    const t = cleanJobText(text);
+    if (!t || t.length > 220) return false;
+    return /兼职|全职|实习|社招|校招|教师|老师|助教|英语|绘本|课程|客服|销售|运营|岗位|职位|发布|招聘|在招|城市|地区|[一-龥]{2,}(?:市|区|县)/.test(t);
+  }
+
+  function extractCityFromText(text) {
+    const t = cleanJobText(text);
+    const direct = t.match(/(?:^|\s|[|·_\-（(])([一-龥]{2,8})(?:市|区|县)?(?:\s|[|·_\-）)]|$)/);
+    if (direct && !/职位|岗位|招聘|推荐|牛人|管理|客服|权益|工具|英语|教师|老师|助教|课程|兼职|全职/.test(direct[1])) return direct[1];
+    const labeled = t.match(/(?:城市|地区|工作地|工作城市)[:：\s]*([一-龥]{2,8})/);
+    return labeled ? labeled[1] : "";
+  }
+
+  function extractTitleFromJobText(text, city) {
+    let t = cleanJobText(text);
+    if (city) t = t.replace(new RegExp(city, "g"), " ");
+    t = t.replace(/\b\d+(?:-\d+)?[Kk]\b|\d+-\d+元\/月|面议|刚刚活跃|今日活跃|最近活跃|在招|招聘中|已发布|发布中/g, " ");
+    t = t.replace(/城市|地区|工作地|工作城市|职位|岗位|推荐牛人|牛人/g, " ");
+    t = cleanJobText(t);
+    const parts = t.split(/\s+|[|]/).filter((part) => part && !/^\d+$/.test(part));
+    const hit = parts.find((part) => /兼职|全职|教师|老师|助教|英语|绘本|课程|客服|销售|运营/.test(part));
+    return cleanJobText(hit || parts[0] || "");
+  }
+
+  function cleanCityText(value) {
+    return cleanJobText(value).replace(/市$|区$|县$/g, "");
+  }
+
+  function cleanJobText(value) {
+    return String(value || "").replace(/\s+/g, " ").trim();
+  }
+
+  function sanitizeJobId(value) {
+    const text = String(value || "").trim();
+    if (!/^[A-Za-z0-9_-]{8,}$/.test(text)) return "";
+    if (!/[A-Za-z]/.test(text)) return "";
+    return text;
+  }
+
+  function isVisibleLoose(el) {
+    if (!el) return false;
+    const style = getComputedStyle(el);
+    const rect = el.getBoundingClientRect();
+    return style.display !== "none"
+      && style.visibility !== "hidden"
+      && rect.width > 0
+      && rect.height > 0;
+  }
+
+  function elementLabel(el) {
+    if (!el) return "";
+    return [
+      el.innerText || el.textContent || "",
+      el.getAttribute("title") || "",
+      el.getAttribute("aria-label") || ""
+    ].join(" ").replace(/\s+/g, " ").trim();
+  }
+
+  function clickElement(el) {
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const x = rect.left + Math.min(Math.max(rect.width / 2, 4), Math.max(4, rect.width - 4));
+    const y = rect.top + Math.min(Math.max(rect.height / 2, 4), Math.max(4, rect.height - 4));
+    clickElementAt(el, x, y);
+  }
+
+  function clickElementAt(el, x, y) {
+    if (!el) return;
+    if (typeof el.focus === "function") {
+      try { el.focus({ preventScroll: true }); } catch (_) { try { el.focus(); } catch (_) {} }
+    }
+    const pointerTypes = ["pointerover", "pointerenter", "pointermove", "pointerdown", "pointerup"];
+    for (const type of pointerTypes) {
+      const EventCtor = typeof PointerEvent === "function" ? PointerEvent : MouseEvent;
+      el.dispatchEvent(new EventCtor(type, {
+        bubbles: true,
+        cancelable: true,
+        view: window,
+        clientX: x,
+        clientY: y,
+        pointerId: 1,
+        pointerType: "mouse",
+        isPrimary: true,
+        button: 0,
+        buttons: type === "pointerdown" ? 1 : 0
+      }));
+    }
+    for (const type of ["mouseover", "mousemove", "mousedown", "mouseup", "click"]) {
+      el.dispatchEvent(new MouseEvent(type, {
+        bubbles: true,
+        cancelable: true,
+        view: window,
+        clientX: x,
+        clientY: y,
+        button: 0,
+        buttons: type === "mousedown" ? 1 : 0
+      }));
+    }
+    if (typeof el.click === "function") el.click();
+  }
+}
+
+async function selectRecommendJobInPage(targetJob) {
+  const job = normalizeJob(targetJob);
+  if (!job) return { ok: true, clicked: false, reason: "未选择目标岗位" };
+  const current = currentRecommendJobId();
+  if (job.jobId && current && current === job.jobId) {
+    return { ok: true, clicked: false, reason: "目标岗位已选中", currentJobId: current };
+  }
+
+  const currentTopJob = currentJobFromTopDropdown();
+  if (!job.jobId && currentTopJob && scoreCandidate({ text: currentTopJob.label || `${currentTopJob.city || ""} ${currentTopJob.title || ""}` }, job) >= 70) {
+    return {
+      ok: true,
+      clicked: false,
+      selected: true,
+      reason: "target job already selected by top label",
+      currentJobId: current,
+      targetText: currentTopJob.label || ""
+    };
+  }
+
+  await tryOpenJobDropdown();
+  await sleep(650);
+  resetJobDropdownPanelsToTop();
+  await sleep(260);
+  const found = await findTargetJobCandidateInDropdown(job);
+  const candidates = found.candidates || [];
+  const target = found.target;
+
+  if (!target || !target.el) {
+    return {
+      ok: false,
+      clicked: false,
+      reason: `未找到目标岗位入口: ${job.label || `${job.city} ${job.title}` || job.jobId}; best=${found.bestScore || 0}; bestText=${found.bestText || ""}; candidates=${candidates.length}; rounds=${found.scrollRounds || 0}`,
+      currentJobId: current,
+      candidateCount: candidates.length,
+      scrollRounds: found.scrollRounds || 0,
+      bestScore: found.bestScore || 0,
+      bestText: found.bestText || ""
+    };
+  }
+
+  target.el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+  await sleep(120);
+  clickElement(target.el);
+  await sleep(1200);
+  return {
+    ok: true,
+    clicked: true,
+    reason: `已点击岗位 ${target.text.slice(0, 80)}`,
+    currentJobId: current,
+    targetJobId: job.jobId || "",
+    targetText: target.text.slice(0, 120)
+  };
+
+  async function findTargetJobCandidateInDropdown(targetJob) {
+    let best = null;
+    let bestScore = 0;
+    let lastRound = 0;
+    let allCandidates = [];
+    const globalSeen = new Set();
+    for (let pass = 0; pass < 2; pass += 1) {
+      if (pass > 0) {
+        resetJobDropdownPanelsToTop();
+        await sleep(280);
+      }
+      const seen = new Set();
+      for (let round = 0; round < 10; round += 1) {
+        lastRound = Math.max(lastRound, round + pass * 10);
+        const currentCandidates = collectClickableJobCandidates();
+        for (const item of currentCandidates) {
+          const key = cleanText(`${item.text}|${item.href || ""}|${item.jobId || ""}`);
+          if (seen.has(key)) continue;
+          seen.add(key);
+          if (!globalSeen.has(key)) {
+            globalSeen.add(key);
+            allCandidates.push(item);
+          }
+          const score = scoreCandidate(item, targetJob);
+          if (score > bestScore) {
+            bestScore = score;
+            best = item;
+          }
+          if (isExactTargetCandidate(item, targetJob, score)) {
+            return { target: item, candidates: allCandidates, scrollRounds: round + pass * 10, bestScore: score };
+          }
+        }
+
+        const scrolled = scrollJobDropdownPanels(round);
+        if (!scrolled) break;
+        await sleep(320);
+      }
+      if (bestScore >= 62) break;
+    }
+    return {
+      target: bestScore >= 62 ? best : null,
+      candidates: allCandidates,
+      scrollRounds: lastRound,
+      bestScore,
+      bestText: best && best.text ? best.text.slice(0, 120) : ""
+    };
+  }
+
+  function isExactTargetCandidate(item, targetJob, score) {
+    if (targetJob.jobId) {
+      return (item.jobId && item.jobId === targetJob.jobId)
+        || (item.href && item.href.includes(encodeURIComponent(targetJob.jobId)));
+    }
+    const text = cleanText(`${item.text || ""} ${item.href || ""}`);
+    const parsed = parseJobDropdownText(item.text || "");
+    const cityOk = !targetJob.city || text.includes(targetJob.city) || parsed.city === targetJob.city;
+    const titleOk = !targetJob.title || fuzzyJobTextMatch(text, targetJob.title) || fuzzyJobTextMatch(parsed.title, targetJob.title);
+    const labelOk = !targetJob.label || fuzzyJobTextMatch(text, targetJob.label);
+    return score >= 62 && cityOk && (titleOk || labelOk || score >= 85);
+  }
+
+  function scrollJobDropdownPanels(round) {
+    const panels = findJobDropdownPanels();
+    const targets = collectJobDropdownScrollTargets(panels);
+    let moved = false;
+    let wheelSent = false;
+    for (const panel of targets) {
+      const before = panel.scrollTop || 0;
+      const max = Math.max(0, (panel.scrollHeight || 0) - (panel.clientHeight || 0));
+      const rect = panel.getBoundingClientRect();
+      const wheelX = Math.round(rect.left + Math.min(Math.max(rect.width * 0.5, 20), Math.max(20, rect.width - 20)));
+      const wheelY = Math.round(rect.top + Math.min(Math.max(rect.height * 0.5, 20), Math.max(20, rect.height - 20)));
+      if (max > before + 4) {
+        panel.scrollTop = Math.min(max, before + Math.max(180, Math.floor((panel.clientHeight || 280) * 0.82)));
+        panel.dispatchEvent(new Event("scroll", { bubbles: true }));
+        moved = moved || panel.scrollTop !== before;
+      }
+      if (round < 8) {
+        panel.dispatchEvent(new WheelEvent("wheel", {
+          bubbles: true,
+          cancelable: true,
+          clientX: wheelX,
+          clientY: wheelY,
+          deltaY: 420,
+          deltaMode: 0
+        }));
+        wheelSent = true;
+      }
+    }
+    return moved || (wheelSent && round < 8);
+  }
+
+  function resetJobDropdownPanelsToTop() {
+    const panels = findJobDropdownPanels();
+    const targets = collectJobDropdownScrollTargets(panels);
+    for (const panel of targets) {
+      try {
+        if (panel.scrollTop !== 0) {
+          panel.scrollTop = 0;
+          panel.dispatchEvent(new Event("scroll", { bubbles: true }));
+        }
+        const rect = panel.getBoundingClientRect();
+        panel.dispatchEvent(new WheelEvent("wheel", {
+          bubbles: true,
+          cancelable: true,
+          clientX: Math.round(rect.left + Math.max(20, rect.width * 0.5)),
+          clientY: Math.round(rect.top + Math.max(20, rect.height * 0.5)),
+          deltaY: -900,
+          deltaMode: 0
+        }));
+      } catch (_) {}
+    }
+  }
+
+  function collectJobDropdownScrollTargets(panels) {
+    const out = [];
+    const seen = new Set();
+    for (const panel of panels) {
+      const nodes = [
+        panel,
+        ...Array.from(panel.querySelectorAll("div,ul,section,[class*='scroll'],[class*='list'],[class*='menu']"))
+      ];
+      for (const node of nodes) {
+        if (!node || seen.has(node) || !isVisibleLoose(node)) continue;
+        seen.add(node);
+        const style = getComputedStyle(node);
+        const overflow = `${style.overflowY || ""} ${style.overflow || ""}`;
+        const max = (node.scrollHeight || 0) - (node.clientHeight || 0);
+        if (max > 4 || /auto|scroll|overlay/.test(overflow)) out.push(node);
+      }
+      if (!out.includes(panel)) out.push(panel);
+    }
+    return out;
+  }
+
+  function currentJobFromTopDropdown() {
+    const trigger = findTopJobDropdownTrigger();
+    if (!trigger) return null;
+    const text = cleanText(elementLabel(trigger));
+    if (!text) return null;
+    const parsed = parseJobDropdownText(text);
+    return {
+      city: parsed.city,
+      title: parsed.title,
+      label: text
+    };
+  }
+
+  function collectClickableJobCandidates() {
+    const panels = findJobDropdownPanels();
+    const rowCandidates = panels.flatMap((panel) => collectDropdownRows(panel))
+      .map((row) => ({
+        el: row.el,
+        text: row.text,
+        href: row.href,
+        jobId: row.jobId,
+        rect: row.rect
+      }));
+    if (rowCandidates.length) return rowCandidates;
+    const nodes = Array.from(new Set(panels.flatMap((panel) => (
+      Array.from(panel.querySelectorAll("li,div,p,span,a,[role='option'],[class*='item'],[class*='option']"))
+    ))));
+    const out = [];
+    for (const el of nodes) {
+      if (!isVisibleLoose(el)) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 180 || rect.height < 18 || rect.height > 78) continue;
+      const text = cleanText(el.innerText || el.textContent || el.getAttribute("title") || el.getAttribute("aria-label") || "");
+      const href = el.href || el.getAttribute("href") || "";
+      const meta = cleanText(`${text} ${href} ${String(el.className || "")}`);
+      const jobId = sanitizeJobId(extractJobIdFromElement(el) || extractJobIdFromUrl(href));
+      if (!isJobDropdownItemText(meta)) continue;
+      for (const part of splitJobDropdownText(text)) {
+        if (!isJobDropdownItemText(part)) continue;
+        out.push({ el, text: part, href, jobId, rect });
+      }
+    }
+    out.push(...collectPanelTextLineCandidates(panels));
+    return out;
+  }
+
+  function collectDropdownRows(panel) {
+    const panelRect = panel.getBoundingClientRect();
+    const nodes = Array.from(panel.querySelectorAll("li,a,[role='option'],[class*='item'],[class*='option'],div"))
+      .filter(isVisibleLoose)
+      .map((el) => {
+        const rect = el.getBoundingClientRect();
+        const text = cleanText(el.innerText || el.textContent || el.getAttribute("title") || el.getAttribute("aria-label") || "");
+        const href = el.href || el.getAttribute("href") || "";
+        return { el, rect, text, href };
+      })
+      .filter((item) => {
+        if (item.rect.width < Math.min(220, panelRect.width * 0.45)) return false;
+        if (item.rect.height < 22 || item.rect.height > 96) return false;
+        if (item.rect.top < panelRect.top - 2 || item.rect.bottom > panelRect.bottom + 2) return false;
+        return isJobDropdownItemText(item.text);
+      });
+    nodes.sort((a, b) => {
+      if (Math.abs(a.rect.top - b.rect.top) > 4) return a.rect.top - b.rect.top;
+      return b.text.length - a.text.length;
+    });
+    const rows = [];
+    for (const item of nodes) {
+      const existing = rows.find((row) => Math.abs(row.rect.top - item.rect.top) < 10);
+      if (existing) {
+        if (item.text.length > existing.text.length) {
+          existing.el = item.el;
+          existing.rect = item.rect;
+          existing.text = item.text;
+          existing.href = item.href;
+        }
+        continue;
+      }
+      rows.push({
+        el: item.el,
+        rect: item.rect,
+        text: item.text,
+        href: item.href,
+        jobId: sanitizeJobId(extractJobIdFromUrl(item.href))
+      });
+    }
+    return rows;
+  }
+
+  function collectPanelTextLineCandidates(panels) {
+    const out = [];
+    const seen = new Set();
+    for (const panel of panels) {
+      const lines = splitJobDropdownText(panel.innerText || panel.textContent || "")
+        .map((line) => cleanText(line))
+        .filter(Boolean);
+      for (const line of lines) {
+        if (!isJobDropdownItemText(line)) continue;
+        const key = line.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const el = findClickableNodeForText(panel, line) || panel;
+        out.push({
+          el,
+          text: line,
+          href: "",
+          jobId: "",
+          rect: el.getBoundingClientRect()
+        });
+      }
+    }
+    return out;
+  }
+
+  function findClickableNodeForText(panel, text) {
+    const nodes = Array.from(panel.querySelectorAll("li,div,p,span,a,[role='option'],[class*='item'],[class*='option']"))
+      .filter(isVisibleLoose)
+      .filter((el) => cleanText(el.innerText || el.textContent || "").includes(text));
+    nodes.sort((a, b) => {
+      const ar = a.getBoundingClientRect();
+      const br = b.getBoundingClientRect();
+      const as = Math.abs((cleanText(a.innerText || a.textContent || "").length || 0) - text.length) + ar.height / 10;
+      const bs = Math.abs((cleanText(b.innerText || b.textContent || "").length || 0) - text.length) + br.height / 10;
+      return as - bs;
+    });
+    return nodes[0] || null;
+  }
+
+  async function tryOpenJobDropdown() {
+    if (findJobDropdownPanels().length) return true;
+    const trigger = findTopJobDropdownTrigger();
+    if (trigger) {
+      await clickDropdownTriggerElement(trigger, null, () => findJobDropdownPanels().length > 0);
+      if (findJobDropdownPanels().length) return true;
+      await forceOpenVueJobDropdown(trigger, null, () => findJobDropdownPanels().length > 0);
+      if (findJobDropdownPanels().length) return true;
+    }
+    return clickTopJobDropdownFallback();
+  }
+
+  async function clickTopJobDropdownFallback() {
+    const nav = findRecommendNavRow();
+    const y = nav ? Math.round(nav.centerY) : (location.pathname.includes("/web/frame/recommend") ? 42 : 108);
+    const basePoints = [0.52, 0.58, 0.64, 0.70, 0.76, 0.82].map((ratio) => Math.round(window.innerWidth * ratio));
+    const navPoints = nav ? [nav.right + 180, nav.right + 260, nav.right + 360, nav.right + 480].map((x) => Math.round(x)) : [];
+    const points = Array.from(new Set([...basePoints, ...navPoints]
+      .filter((x) => x > 0 && x < window.innerWidth - 12)));
+    for (const x of points) {
+      const el = clickableAncestorAtPoint(x, y);
+      if (!el) continue;
+      clickElement(el);
+      await sleep(220);
+      if (findJobDropdownPanels().length > 0) return true;
+    }
+    return false;
+  }
+
+  function clickableAncestorAtPoint(x, y) {
+    let el = document.elementFromPoint(x, y);
+    for (let depth = 0; el && depth < 6; depth += 1, el = el.parentElement) {
+      const cls = String(el.className || "");
+      const role = el.getAttribute && String(el.getAttribute("role") || "");
+      if (/^(BUTTON|A)$/i.test(el.tagName || "") || role === "button" || /select|job|position|dropdown|current|filter/.test(cls)) return el;
+    }
+    return document.elementFromPoint(x, y);
+  }
+
+  function triggerKeyboardOpen(el, x, y) {
+    if (!el) return;
+    if (!el.hasAttribute("tabindex")) {
+      try { el.setAttribute("tabindex", "0"); } catch (_) {}
+    }
+    if (typeof el.focus === "function") {
+      try { el.focus({ preventScroll: true }); } catch (_) { try { el.focus(); } catch (_) {} }
+    }
+    for (const type of ["mouseenter", "mouseover", "focus", "focusin"]) {
+      const EventCtor = type.startsWith("mouse") ? MouseEvent : FocusEvent;
+      try {
+        el.dispatchEvent(new EventCtor(type, {
+          bubbles: true,
+          cancelable: true,
+          view: window,
+          clientX: x,
+          clientY: y
+        }));
+      } catch (_) {}
+    }
+    for (const key of ["Enter", " ", "ArrowDown"]) {
+      for (const type of ["keydown", "keyup"]) {
+        el.dispatchEvent(new KeyboardEvent(type, {
+          bubbles: true,
+          cancelable: true,
+          key,
+          code: key === " " ? "Space" : key,
+          keyCode: key === "Enter" ? 13 : key === " " ? 32 : 40,
+          which: key === "Enter" ? 13 : key === " " ? 32 : 40
+        }));
+      }
+    }
+  }
+
+  async function clickDropdownTriggerElement(el, debug, isOpen) {
+    const rect = el.getBoundingClientRect();
+    const points = [
+      [rect.left + rect.width * 0.18, rect.top + rect.height / 2],
+      [rect.left + rect.width * 0.50, rect.top + rect.height / 2],
+      [rect.left + rect.width * 0.84, rect.top + rect.height / 2],
+      [rect.right - 14, rect.top + rect.height / 2]
+    ];
+    for (const [x, y] of points) {
+      const rawTarget = document.elementFromPoint(Math.round(x), Math.round(y));
+      const target = clickableAncestorAtPoint(Math.round(x), Math.round(y)) || rawTarget || el;
+      debug && debug(`trigger-point ${Math.round(x)},${Math.round(y)} => ${elementDebug(target)}`);
+      clickElementAt(rawTarget || target, x, y);
+      if (target && target !== rawTarget) clickElementAt(target, x, y);
+      if (el && el !== target) clickElementAt(el, x, y);
+      clickElementAt(el, x, y);
+      triggerKeyboardOpen(el, x, y);
+      await sleep(420);
+      debug && debug(`trigger-point ${Math.round(x)},${Math.round(y)} result=${isOpen() ? 1 : 0}`);
+      if (isOpen()) return true;
+    }
+    return false;
+  }
+
+  async function forceOpenVueJobDropdown(trigger, debug, isOpen) {
+    const root = trigger && trigger.closest
+      ? (trigger.closest(".job-selecter-wrap,.ui-dropmenu,[class*='job-selecter'],[class*='dropmenu']") || trigger)
+      : trigger;
+    const label = root && root.querySelector
+      ? (root.querySelector(".ui-dropmenu-label,[class*='label']") || root)
+      : root;
+    const arrow = root && root.querySelector
+      ? (root.querySelector(".ui-dropmenu-drop-arrow,[class*='arrow'],svg,i") || null)
+      : null;
+    const targets = [label, root, arrow, trigger].filter(Boolean);
+    for (const target of targets) {
+      const rect = target.getBoundingClientRect();
+      if (!rect.width || !rect.height) continue;
+      const points = [
+        [rect.left + Math.min(rect.width * 0.5, rect.width - 8), rect.top + rect.height / 2],
+        [rect.right - 10, rect.top + rect.height / 2]
+      ];
+      for (const [x, y] of points) {
+        debug && debug(`force ${Math.round(x)},${Math.round(y)} => ${elementDebug(target)}`);
+        for (const type of ["pointerover", "pointerenter", "pointermove", "pointerdown", "mousedown", "pointerup", "mouseup", "click"]) {
+          const EventCtor = type.startsWith("pointer") && typeof PointerEvent === "function" ? PointerEvent : MouseEvent;
+          try {
+            target.dispatchEvent(new EventCtor(type, {
+              bubbles: true,
+              cancelable: true,
+              composed: true,
+              view: window,
+              clientX: x,
+              clientY: y,
+              pointerId: 1,
+              pointerType: "mouse",
+              isPrimary: true,
+              button: 0,
+              buttons: /down/.test(type) ? 1 : 0
+            }));
+          } catch (_) {}
+        }
+        try { if (typeof target.click === "function") target.click(); } catch (_) {}
+        triggerKeyboardOpen(target, x, y);
+        await sleep(520);
+        debug && debug(`force result=${isOpen() ? 1 : 0}`);
+        if (isOpen()) return true;
+      }
+    }
+    return false;
+  }
+
+  function findTopJobDropdownTrigger() {
+    const nav = findRecommendNavRow();
+    const structural = nav ? findJobDropdownTriggerBesideNav(nav) : null;
+    if (structural) return structural;
+    const inRecommendFrame = location.pathname.includes("/web/frame/recommend");
+    const topMin = inRecommendFrame ? 0 : 65;
+    const topMax = inRecommendFrame ? 78 : 160;
+    const nodes = Array.from(document.querySelectorAll("button,a,span,div,[role='button'],[class*='select'],[class*='job'],[class*='position']"))
+      .filter(isVisibleLoose)
+      .map((el) => ({ el, text: cleanText(elementLabel(el)), rect: el.getBoundingClientRect() }))
+      .filter((item) => {
+        if (item.rect.top < topMin || item.rect.top > topMax) return false;
+        if (item.rect.left < window.innerWidth * 0.42 || item.rect.width < 280 || item.rect.width > 860) return false;
+        if (item.rect.height < 28 || item.rect.height > 80) return false;
+        if (!item.text || item.text.length < 8 || item.text.length > 180) return false;
+        if (/推荐牛人|精选|最新|筛选|城市|请输入职位名称|调整顺序|职位管理|牛人管理|客服|权益/.test(item.text)) return false;
+        return scoreTopJobTrigger(item) >= 45;
+      });
+    nodes.sort((a, b) => scoreTopJobTrigger(b) - scoreTopJobTrigger(a));
+    return nodes[0] ? nodes[0].el : null;
+  }
+
+  function findRecommendNavRow() {
+    const nodes = Array.from(document.querySelectorAll("button,a,span,div,li"))
+      .filter(isVisibleLoose)
+      .map((el) => ({ el, text: cleanText(elementLabel(el)), rect: el.getBoundingClientRect() }))
+      .filter((item) => /推荐|精选|最新/.test(item.text)
+        && item.text.length <= 12
+        && item.rect.left < window.innerWidth * 0.5
+        && item.rect.width <= 120);
+    const groups = [];
+    for (const item of nodes) {
+      const centerY = item.rect.top + item.rect.height / 2;
+      let group = groups.find((entry) => Math.abs(entry.centerY - centerY) < 12);
+      if (!group) {
+        group = { centerY, left: item.rect.left, right: item.rect.right, words: new Set(), count: 0 };
+        groups.push(group);
+      }
+      group.left = Math.min(group.left, item.rect.left);
+      group.right = Math.max(group.right, item.rect.right);
+      group.count += 1;
+      if (item.text.includes("推荐")) group.words.add("推荐");
+      if (item.text.includes("精选")) group.words.add("精选");
+      if (item.text.includes("最新")) group.words.add("最新");
+    }
+    groups.sort((a, b) => (b.words.size * 10 + b.count) - (a.words.size * 10 + a.count));
+    return groups.find((group) => group.words.size >= 2) || groups[0] || null;
+  }
+
+  function findJobDropdownTriggerBesideNav(nav) {
+    const nodes = Array.from(document.querySelectorAll("button,a,span,div,[role='button'],[class*='select'],[class*='job'],[class*='position']"))
+      .filter(isVisibleLoose)
+      .map((el) => ({ el, text: cleanText(elementLabel(el)), rect: el.getBoundingClientRect() }))
+      .filter((item) => {
+        const centerY = item.rect.top + item.rect.height / 2;
+        if (Math.abs(centerY - nav.centerY) > 24) return false;
+        if (item.rect.left <= nav.right + 20) return false;
+        if (item.rect.width < 160 || item.rect.width > 900 || item.rect.height < 20 || item.rect.height > 90) return false;
+        if (!item.text || item.text.length < 6 || item.text.length > 220) return false;
+        if (/推荐|精选|最新|筛选|城市|职位管理|牛人管理|请输入职位名称|调整顺序|权益/.test(item.text)) return false;
+        return hasSalaryText(item.text) || /[_｜|]\s*[一-龥]{2,8}(?:市)?/.test(item.text) || /[一-龥]{8,}/.test(item.text);
+      });
+    nodes.sort((a, b) => {
+      const score = (item) => {
+        let value = 0;
+        if (hasSalaryText(item.text)) value += 50;
+        if (/[_｜|]\s*[一-龥]{2,8}(?:市)?/.test(item.text)) value += 25;
+        value += Math.min(30, item.rect.width / 20);
+        value -= Math.abs((item.rect.top + item.rect.height / 2) - nav.centerY);
+        return value;
+      };
+      return score(b) - score(a);
+    });
+    return nodes[0] ? nodes[0].el : null;
+  }
+
+  function scoreTopJobTrigger(item) {
+    let score = 0;
+    const text = item.text;
+    const rect = item.rect;
+    if (rect.top >= 76 && rect.top <= 140) score += 30;
+    if (rect.left >= window.innerWidth * 0.45) score += 35;
+    if (rect.width >= 420 && rect.width <= 760) score += 25;
+    if (hasSalaryText(text)) score += 45;
+    if (/[_｜|]\s*[一-龥]{2,8}(?:市)?(?:\s|$)/.test(text)) score += 20;
+    if (/[一-龥]{6,}/.test(text)) score += 10;
+    if (/[_｜|]/.test(text)) score += 10;
+    return score;
+  }
+
+  function findJobDropdownPanels() {
+    const inRecommendFrame = location.pathname.includes("/web/frame/recommend");
+    const topMin = inRecommendFrame ? 28 : 80;
+    const topMax = inRecommendFrame ? 260 : 360;
+    const nodes = Array.from(document.querySelectorAll("div,ul,section,[role='listbox'],[class*='dropdown'],[class*='select'],[class*='popover'],[class*='popper'],[class*='menu']"))
+      .filter(isVisibleLoose)
+      .map((el) => ({ el, text: cleanText(el.innerText || el.textContent || ""), rect: el.getBoundingClientRect() }))
+      .filter((item) => {
+        const { rect, text } = item;
+        if (rect.top < topMin || rect.top > topMax || rect.left < 260 || rect.width < 220 || rect.width > 980) return false;
+        if (rect.height < 50 || rect.height > 760) return false;
+        if (!text || text.length < 20) return false;
+        if (/请输入职位名称|调整顺序/.test(text)) return true;
+        if (item.rect.top <= topMin + 40 && (text.match(salaryPattern()) || []).length >= 2) return true;
+        return false;
+      });
+    nodes.sort((a, b) => {
+      const score = (item) => {
+        let value = 0;
+        if (/请输入职位名称/.test(item.text)) value += 40;
+        if (/调整顺序/.test(item.text)) value += 25;
+        value += Math.min(50, (item.text.match(salaryPattern()) || []).length * 12);
+        value -= Math.abs(item.rect.top - 180) / 20;
+        return value;
+      };
+      return score(b) - score(a);
+    });
+    return nodes.slice(0, 3).map((item) => item.el);
+  }
+
+  function isJobDropdownItemText(text) {
+    const t = cleanText(text);
+    if (!t || t.length < 8 || t.length > 220) return false;
+    if (/请输入职位名称|调整顺序|推荐牛人|职位管理|牛人管理|筛选|搜索|权益/.test(t)) return false;
+    if (!hasSalaryText(t)) return false;
+    if ((t.match(salaryPattern()) || []).length > 1) return false;
+    if (/岁|本科|硕士|博士|工作经历|教育经历|优势|刚刚活跃|在线|离职|到岗/.test(t)) return false;
+    return true;
+  }
+
+  function hasSalaryText(text) {
+    return salaryPattern().test(String(text || ""));
+  }
+
+  function salaryPattern() {
+    return /(?:\d{2,6}(?:-\d{2,6})?元\/(?:月|天|时|小时)|(?:^|[\s_｜|])\d+(?:\.\d+)?[Kk](?:-\d+(?:\.\d+)?[Kk]?)?(?:\/(?:月|天|时|小时))?(?=\s|$)|面议)/g;
+  }
+
+  function splitJobDropdownText(raw) {
+    const text = cleanText(String(raw || "").replace(/\r/g, "\n"));
+    const salaryMatches = Array.from(text.matchAll(salaryPattern()));
+    const bySalary = [];
+    let start = 0;
+    for (const match of salaryMatches) {
+      const end = match.index + match[0].length;
+      const chunk = cleanText(text.slice(start, end)
+        .replace(/^(请输入职位名称|调整顺序)\s*/g, "")
+        .replace(/^[-_｜|·\s]+/g, ""));
+      if (chunk) bySalary.push(chunk);
+      start = end;
+    }
+    if (bySalary.length) return bySalary;
+    const matches = Array.from(text.matchAll(/(?:^|\s)((?:兼职|全职|实习)[\s\S]*?)(?=\s(?:兼职|全职|实习)(?:·|[:：]|【|[一-龥A-Za-z])|\s调整顺序|$)/g))
+      .map((match) => cleanText(match[1]))
+      .filter(Boolean);
+    if (matches.length) return matches;
+    return String(raw || "")
+      .replace(/\r/g, "\n")
+      .replace(/调整顺序/g, "\n调整顺序\n")
+      .split(/\n+/)
+      .map((line) => cleanText(line))
+      .filter(Boolean);
+  }
+
+  function parseJobDropdownText(text) {
+    let t = cleanText(text);
+    const beforeSalary = cleanText(t.replace(salaryTailPattern(), ""));
+    const city = cleanText(
+      (beforeSalary.match(/[_｜|]\s*([一-龥]{2,8})(?:市)?$/) || ["", ""])[1]
+      || (beforeSalary.match(/\s([一-龥]{2,8})(?:市)?$/) || ["", ""])[1]
+      || ""
+    ).replace(/市$|区$|县$/g, "");
+    let title = beforeSalary || t;
+    if (city) title = title.replace(new RegExp(`[_｜|\\s]*${city}(?:市)?$`), "");
+    return { city, title: cleanText(title) };
+  }
+
+  function salaryTailPattern() {
+    return /(?:\d{2,6}(?:-\d{2,6})?元\/(?:月|天|时|小时)|(?:^|[\s_｜|])\d+(?:\.\d+)?[Kk](?:-\d+(?:\.\d+)?[Kk]?)?(?:\/(?:月|天|时|小时))?(?=\s|$)|面议).*$/;
+  }
+
+  function scoreCandidate(item, target) {
+    const text = cleanText(`${item.text} ${item.href || ""}`);
+    const parsed = parseJobDropdownText(item.text || "");
+    let score = 0;
+    if (target.city && (text.includes(target.city) || parsed.city === target.city)) score += 45;
+    if (target.title && (fuzzyJobTextMatch(text, target.title) || fuzzyJobTextMatch(parsed.title, target.title))) score += 45;
+    if (target.label && fuzzyJobTextMatch(text, target.label)) score += 30;
+    if (item.jobId && target.jobId && item.jobId === target.jobId) score += 100;
+    if (/推荐牛人|职位管理|牛人管理|沟通|筛选|搜索|发布职位/.test(text)) score -= 60;
+    return score;
+  }
+
+  function fuzzyJobTextMatch(text, target) {
+    const left = compactJobText(text);
+    const right = compactJobText(target);
+    if (!right) return true;
+    if (!left) return false;
+    if (left.includes(right) || right.includes(left)) return true;
+    const tokens = compactJobTokens(target)
+      .split(/[\s_｜|·【】\[\]（）()、，,;；:：!！]+/)
+      .map((part) => compactJobText(part))
+      .filter((part) => part.length >= 2 && !/^\d+$/.test(part) && !/元|月|天|时|小时/.test(part));
+    if (!tokens.length) return false;
+    const hits = tokens.filter((part) => left.includes(part)).length;
+    return hits >= Math.min(2, tokens.length) || hits / tokens.length >= 0.5;
+  }
+
+  function compactJobTokens(value) {
+    const raw = cleanText(value);
+    const normalized = typeof raw.normalize === "function" ? raw.normalize("NFKC") : raw;
+    return normalized
+      .replace(/[|｜¦]/g, " ")
+      .replace(/[\u3010\u3011\u300C\u300D\u300E\u300F\u300A\u300B\u3008\u3009\[\]{}()（）]/g, " ");
+  }
+
+  function compactJobText(value) {
+    const raw = cleanText(value);
+    const normalized = typeof raw.normalize === "function" ? raw.normalize("NFKC") : raw;
+    return normalized
+      .replace(/[|｜¦]/g, "")
+      .replace(/[｜|]/g, "")
+      .replace(/[【】\[\]（）()《》<>〈〉]/g, "")
+      .replace(/[·•、，,;；:：!！\-_—~～\s]/g, "")
+      .replace(/(?:\d{2,6}(?:-\d{2,6})?元\/(?:月|天|时|小时)|\d+(?:\.\d+)?[Kk](?:-\d+(?:\.\d+)?[Kk]?)?(?:\/(?:月|天|时|小时))?|面议).*$/g, "");
+  }
+
+  function normalizeJob(value) {
+    if (!value || typeof value !== "object") return null;
+    const out = {
+      jobId: sanitizeJobId(value.jobId || value.encryptJobId || ""),
+      city: cleanText(value.city || value.region || value.location || ""),
+      title: cleanText(value.title || value.jobTitle || value.name || ""),
+      label: cleanText(value.label || "")
+    };
+    return (out.jobId || out.city || out.title || out.label) ? out : null;
+  }
+
+  function currentRecommendJobId() {
+    try {
+      const params = new URL(location.href).searchParams;
+      return sanitizeJobIdInPage(params.get("jobid") || params.get("jobId") || "");
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function extractJobIdFromElement(el) {
+    const attrs = ["data-jobid", "data-job-id", "data-job", "data-id", "jobid", "jobId"];
+    for (const attr of attrs) {
+      const value = el.getAttribute && el.getAttribute(attr);
+      if (value && sanitizeJobId(value)) return sanitizeJobId(value);
+    }
+    return "";
+  }
+
+  function extractJobIdFromUrl(url) {
+    try {
+      const params = new URL(url, location.origin).searchParams;
+      return sanitizeJobId(params.get("jobid") || params.get("jobId") || "");
+    } catch (_) {
+      const match = String(url || "").match(/[?&](?:jobid|jobId)=([^&#]+)/);
+      return match ? sanitizeJobId(decodeURIComponent(match[1])) : "";
+    }
+  }
+
+  function looksLikeJobChoice(text) {
+    const t = cleanText(text);
+    if (!t || t.length > 220) return false;
+    return /兼职|全职|实习|社招|校招|教师|老师|助教|英语|绘本|课程|客服|销售|运营|岗位|职位|发布|招聘|在招|城市|地区|[一-龥]{2,}(?:市|区|县)/.test(t);
+  }
+
+  function elementLabel(el) {
+    if (!el) return "";
+    return [
+      el.innerText || el.textContent || "",
+      el.getAttribute("title") || "",
+      el.getAttribute("aria-label") || ""
+    ].join(" ").replace(/\s+/g, " ").trim();
+  }
+
+  function clickElement(el) {
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const x = rect.left + Math.min(Math.max(rect.width / 2, 4), Math.max(4, rect.width - 4));
+    const y = rect.top + Math.min(Math.max(rect.height / 2, 4), Math.max(4, rect.height - 4));
+    clickElementAt(el, x, y);
+  }
+
+  function clickElementAt(el, x, y) {
+    if (!el) return;
+    if (typeof el.focus === "function") {
+      try { el.focus({ preventScroll: true }); } catch (_) { try { el.focus(); } catch (_) {} }
+    }
+    const pointerTypes = ["pointerover", "pointerenter", "pointermove", "pointerdown", "pointerup"];
+    for (const type of pointerTypes) {
+      const EventCtor = typeof PointerEvent === "function" ? PointerEvent : MouseEvent;
+      el.dispatchEvent(new EventCtor(type, {
+        bubbles: true,
+        cancelable: true,
+        view: window,
+        clientX: x,
+        clientY: y,
+        pointerId: 1,
+        pointerType: "mouse",
+        isPrimary: true,
+        button: 0,
+        buttons: type === "pointerdown" ? 1 : 0
+      }));
+    }
+    for (const type of ["mouseover", "mousemove", "mousedown", "mouseup", "click"]) {
+      el.dispatchEvent(new MouseEvent(type, {
+        bubbles: true,
+        cancelable: true,
+        view: window,
+        clientX: x,
+        clientY: y,
+        button: 0,
+        buttons: type === "mousedown" ? 1 : 0
+      }));
+    }
+    if (typeof el.click === "function") el.click();
+  }
+
+  function isVisibleLoose(el) {
+    if (!el) return false;
+    const style = getComputedStyle(el);
+    const rect = el.getBoundingClientRect();
+    return style.display !== "none"
+      && style.visibility !== "hidden"
+      && rect.width > 0
+      && rect.height > 0;
+  }
+
+  function cleanText(value) {
+    return String(value || "").replace(/\s+/g, " ").trim();
+  }
+
+  function sanitizeJobId(value) {
+    const text = String(value || "").trim();
+    if (!/^[A-Za-z0-9_-]{8,}$/.test(text)) return "";
+    if (!/[A-Za-z]/.test(text)) return "";
+    return text;
+  }
+
+  function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+}
+
+function normalizeTargetJob(job) {
+  if (!job || typeof job !== "object") return null;
+  const text = (value) => String(value || "").trim();
+  const out = {
+    id: text(job.id || job.jobId || job.value),
+    jobId: sanitizeRecommendJobId(job.jobId || job.encryptJobId || ""),
+    city: text(job.city || job.region || job.location),
+    title: text(job.title || job.jobTitle || job.name),
+    label: text(job.label)
+  };
+  if (!out.label) out.label = [out.city, out.title].filter(Boolean).join(" | ") || out.jobId;
+  return (out.jobId || out.city || out.title || out.label) ? out : null;
+}
+
+function sanitizeRecommendJobId(value) {
+  const text = String(value || "").trim();
+  if (!/^[A-Za-z0-9_-]{8,}$/.test(text)) return "";
+  if (!/[A-Za-z]/.test(text)) return "";
+  return text;
+}
+
+async function collectRecommendJobsFromActivePage() {
+  const tab = await getActiveBossTab();
+  if (!tab || tab.id == null) {
+    await appendLog("读取岗位失败: 没有 BOSS 标签页");
+    return { ok: false, error: "no_boss_tab", jobs: [] };
+  }
+  await chrome.tabs.update(tab.id, { active: true });
+  const currentUrl = String(tab.url || "");
+  if (!currentUrl.includes("/web/chat/recommend")) {
+    await appendLog(`打开推荐牛人页读取岗位: ${shortUrl(currentUrl) || "当前页"}`);
+    await chrome.tabs.update(tab.id, { url: "https://www.zhipin.com/web/chat/recommend", active: true });
+    await waitForTabComplete(tab.id, 30000).catch(() => {});
+    await delay(1800);
+  }
+
+  let results = await executeRecommendJobsCollectionScript(tab.id);
+  let allValues = (Array.isArray(results) ? results : [])
+    .map((item, index) => ({
+      frameId: item && item.frameId != null ? item.frameId : index,
+      ...((item && item.result) || {})
+    }))
+    .filter(Boolean);
+  let values = allValues
+    .filter((value) => value && value.dropdownOpened);
+  let rawJobs = values.flatMap((value) => {
+    const fromJobs = Array.isArray(value.jobs)
+      ? value.jobs.filter((job) => job && (job.source === "dropdown" || job.source === "dropdown_text" || job.source === "current"))
+      : [];
+    const fromPanel = Array.isArray(value.panelJobs)
+      ? value.panelJobs.filter((job) => job && job.source === "dropdown_text")
+      : [];
+    return [...fromJobs, ...fromPanel];
+  });
+  let jobs = dedupeJobs(rawJobs);
+  if (!jobs.length) {
+    const realClick = await openRecommendJobDropdownWithDebugger(tab.id, allValues);
+    if (realClick.ok) {
+      await appendLog(`岗位下拉真实点击: ${realClick.detail}`);
+      await delay(900);
+      results = await executeRecommendJobsCollectionScript(tab.id);
+      allValues = (Array.isArray(results) ? results : [])
+        .map((item, index) => ({
+          frameId: item && item.frameId != null ? item.frameId : index,
+          ...((item && item.result) || {})
+        }))
+        .filter(Boolean);
+      values = allValues.filter((value) => value && value.dropdownOpened);
+      rawJobs = values.flatMap((value) => {
+        const fromJobs = Array.isArray(value.jobs)
+          ? value.jobs.filter((job) => job && (job.source === "dropdown" || job.source === "dropdown_text" || job.source === "current"))
+          : [];
+        const fromPanel = Array.isArray(value.panelJobs)
+          ? value.panelJobs.filter((job) => job && job.source === "dropdown_text")
+          : [];
+        return [...fromJobs, ...fromPanel];
+      });
+      jobs = dedupeJobs(rawJobs);
+    } else if (realClick.reason) {
+      await appendLog(`岗位下拉真实点击失败: ${realClick.reason}`);
+    }
+  }
+  const current = values.find((value) => value.currentJob && (value.currentJob.jobId || value.currentJob.city || value.currentJob.title));
+  if (current && current.currentJob) {
+    const currentJob = normalizeTargetJob(current.currentJob);
+    if (currentJob && !jobs.some((job) => sameJobChoice(job, currentJob))) jobs.unshift(currentJob);
+  }
+
+  let debug = values.flatMap((value) => Array.isArray(value.panelDebug) ? value.panelDebug : []).slice(0, 2);
+  let openDebug = allValues.flatMap((value) => Array.isArray(value.dropdownOpenDebug) ? value.dropdownOpenDebug : []).slice(0, 18);
+  await appendLog(`读取岗位: ${jobs.length} 个${jobs.length ? `；${jobs.slice(0, 6).map((job) => job.label || `${job.city} ${job.title}`).join(" / ")}` : ""}`);
+  if (rawJobs.length !== jobs.length || rawJobs.length) await appendLog(`岗位去重诊断: raw=${rawJobs.length} dedupe=${jobs.length}`);
+  if (openDebug.length) await appendLog(`自动下拉诊断: ${openDebug.join(" || ").slice(0, 4000)}`);
+  if (debug.length) await appendLog(`岗位下拉诊断: ${debug.join(" || ")}`);
+  if (!jobs.length) {
+    return { ok: false, error: "未从顶部岗位下拉读取到岗位，请确认当前在推荐牛人页，并手动点开顶部岗位下拉后再试", jobs: [] };
+  }
+  return { ok: true, jobs };
+}
+
+async function executeRecommendJobsCollectionScript(tabId) {
+  try {
+    return await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      world: "MAIN",
+      func: collectRecommendJobsInPage
+    });
+  } catch (_) {
+    return chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      func: collectRecommendJobsInPage
+    });
+  }
+}
+
+async function openRecommendJobDropdownWithDebugger(tabId, allValues) {
+  const frameValue = (allValues || []).find((value) => value
+    && value.dropdownClickTarget
+    && value.isRecommendFrame
+    && /\/web\/frame\/recommend/.test(String(value.url || "")))
+    || (allValues || []).find((value) => value && value.dropdownClickTarget && value.isRecommendFrame);
+  if (!frameValue || !frameValue.dropdownClickTarget) {
+    return { ok: false, reason: "未找到推荐 iframe 内的岗位下拉坐标" };
+  }
+
+  const rectResult = await chrome.scripting.executeScript({
+    target: { tabId },
+    func: getRecommendIframeRectsInTopPage
+  }).catch((error) => ([{ result: { error: error && error.message ? error.message : String(error) } }]));
+  const rects = rectResult && rectResult[0] && Array.isArray(rectResult[0].result)
+    ? rectResult[0].result
+    : [];
+  const iframeRect = rects.find((rect) => /\/web\/frame\/recommend/.test(String(rect.src || ""))) || rects[0];
+  if (!iframeRect) {
+    return { ok: false, reason: "未找到推荐 iframe 外层坐标" };
+  }
+
+  const target = frameValue.dropdownClickTarget;
+  const rect = target.rect || {};
+  const innerY = Math.round(Number(target.y || 0));
+  const centerX = Number(target.x || 0);
+  const left = Number(rect.left || 0);
+  const width = Number(rect.width || 0);
+  const innerXs = width > 40
+    ? [
+        left + width * 0.18,
+        left + width * 0.38,
+        centerX,
+        left + width * 0.68,
+        Math.max(left + 12, left + width - 18)
+      ]
+    : [centerX];
+  const points = Array.from(new Set(innerXs
+    .map((value) => Math.round(Number(value || 0)))
+    .filter((value) => Number.isFinite(value) && value > 0)));
+  if (!points.length || !Number.isFinite(innerY) || innerY <= 0) {
+    return { ok: false, reason: `岗位下拉坐标异常 x=${points.join("/")} y=${innerY}` };
+  }
+
+  const attempts = [];
+  for (const innerX of points) {
+    const x = Math.round(Number(iframeRect.left || 0) + innerX);
+    const y = Math.round(Number(iframeRect.top || 0) + innerY);
+    const clicked = await dispatchDebuggerMouseClick(tabId, x, y);
+    attempts.push(`${x},${y}/inner=${innerX},${innerY}${clicked.ok ? "" : `:${clicked.reason || "fail"}`}`);
+    if (!clicked.ok) continue;
+    await delay(550);
+    const verify = await probeRecommendJobDropdownOpen(tabId);
+    if (verify.opened || verify.jobCount > 0) {
+      return {
+        ok: true,
+        detail: `${x},${y}; iframe=${Math.round(iframeRect.left)},${Math.round(iframeRect.top)}; inner=${innerX},${innerY}; verify jobs=${verify.jobCount} opened=${verify.opened ? 1 : 0}`
+      };
+    }
+    attempts.push(`verify jobs=${verify.jobCount} opened=${verify.opened ? 1 : 0}`);
+  }
+  return { ok: false, reason: `真实点击后岗位下拉未展开: ${attempts.join(" | ").slice(0, 700)}` };
+}
+
+async function probeRecommendJobDropdownOpen(tabId) {
+  const results = await executeRecommendJobsCollectionScript(tabId).catch(() => []);
+  const values = (Array.isArray(results) ? results : [])
+    .map((item) => item && item.result)
+    .filter(Boolean);
+  return summarizeDropdownProbeValues(values);
+}
+
+function summarizeDropdownProbeValues(values) {
+  const jobCount = values.reduce((sum, value) => {
+    const jobs = Array.isArray(value.jobs)
+      ? value.jobs.filter((job) => job && /dropdown|current/.test(String(job.source || ""))).length
+      : 0;
+    const panelJobs = Array.isArray(value.panelJobs) ? value.panelJobs.length : 0;
+    return sum + Math.max(jobs, panelJobs);
+  }, 0);
+  return {
+    opened: values.some((value) => value && value.dropdownOpened),
+    jobCount
+  };
+}
+
+function getRecommendIframeRectsInTopPage() {
+  return Array.from(document.querySelectorAll("iframe"))
+    .map((iframe) => {
+      const rect = iframe.getBoundingClientRect();
+      return {
+        src: iframe.getAttribute("src") || iframe.src || "",
+        left: Math.round(rect.left),
+        top: Math.round(rect.top),
+        width: Math.round(rect.width),
+        height: Math.round(rect.height),
+        visible: rect.width > 0 && rect.height > 0
+      };
+    })
+    .filter((item) => item.visible && item.width > 200 && item.height > 200);
+}
+
+async function dispatchDebuggerMouseClick(tabId, x, y) {
+  const target = { tabId };
+  let attached = false;
+  try {
+    await chrome.debugger.attach(target, "1.3");
+    attached = true;
+    await chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", {
+      type: "mouseMoved",
+      x,
+      y,
+      button: "none",
+      clickCount: 0
+    });
+    await chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", {
+      type: "mousePressed",
+      x,
+      y,
+      button: "left",
+      buttons: 1,
+      clickCount: 1
+    });
+    await delay(80);
+    await chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", {
+      type: "mouseReleased",
+      x,
+      y,
+      button: "left",
+      buttons: 0,
+      clickCount: 1
+    });
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, reason: error && error.message ? error.message : String(error) };
+  } finally {
+    if (attached) {
+      try { await chrome.debugger.detach(target); } catch (_) {}
+    }
+  }
+}
+
+async function ensureRecommendJobSelected(tabId, targetJob, options = {}) {
+  const job = normalizeTargetJob(targetJob);
+  if (!job) return { ok: true, reason: "no_target_job" };
+
+  const beforeFrames = await getTabFrames(tabId);
+  if (beforeFrames.some((frame) => recommendFrameMatchesJob(frame.url, job))) {
+    await appendLog(`目标岗位已就绪: ${job.label || job.city || job.jobId}`);
+    return { ok: true, reason: "already_selected" };
+  }
+
+  let results = await chrome.scripting.executeScript({
+    target: { tabId, allFrames: true },
+    func: selectRecommendJobInPage,
+    args: [job]
+  }).catch((error) => ([{ result: { ok: false, reason: error && error.message ? error.message : String(error) } }]));
+  let values = (Array.isArray(results) ? results : [])
+    .map((item) => item && item.result)
+    .filter(Boolean);
+  let best = values.find((value) => value.ok && value.clicked)
+    || values.find((value) => value.ok)
+    || values.find((value) => value.reason)
+    || { ok: false, reason: "岗位切换脚本没有返回结果" };
+
+  if (!best.ok) {
+    const probeResults = await executeRecommendJobsCollectionScript(tabId);
+    const allValues = (Array.isArray(probeResults) ? probeResults : [])
+      .map((item, index) => ({
+        frameId: item && item.frameId != null ? item.frameId : index,
+        ...((item && item.result) || {})
+      }))
+      .filter(Boolean);
+    const probeState = summarizeDropdownProbeValues(allValues);
+    if (probeState.opened || probeState.jobCount > 0) {
+      await appendLog(`岗位切换探测已打开下拉: jobs=${probeState.jobCount} opened=${probeState.opened ? 1 : 0}`);
+      results = await chrome.scripting.executeScript({
+        target: { tabId, allFrames: true },
+        func: selectRecommendJobInPage,
+        args: [job]
+      }).catch((error) => ([{ result: { ok: false, reason: error && error.message ? error.message : String(error) } }]));
+      values = (Array.isArray(results) ? results : [])
+        .map((item) => item && item.result)
+        .filter(Boolean);
+      best = values.find((value) => value.ok && value.clicked)
+        || values.find((value) => value.ok)
+        || values.find((value) => value.reason)
+        || { ok: false, reason: "岗位切换脚本没有返回结果" };
+    }
+  }
+
+  if (!best.ok) {
+    const probeResults = await executeRecommendJobsCollectionScript(tabId);
+    const allValues = (Array.isArray(probeResults) ? probeResults : [])
+      .map((item, index) => ({
+        frameId: item && item.frameId != null ? item.frameId : index,
+        ...((item && item.result) || {})
+      }))
+      .filter(Boolean);
+    const realClick = await openRecommendJobDropdownWithDebugger(tabId, allValues);
+    if (realClick.ok) {
+      await appendLog(`岗位切换下拉真实点击: ${realClick.detail}`);
+      await delay(900);
+      results = await chrome.scripting.executeScript({
+        target: { tabId, allFrames: true },
+        func: selectRecommendJobInPage,
+        args: [job]
+      }).catch((error) => ([{ result: { ok: false, reason: error && error.message ? error.message : String(error) } }]));
+      values = (Array.isArray(results) ? results : [])
+        .map((item) => item && item.result)
+        .filter(Boolean);
+      best = values.find((value) => value.ok && value.clicked)
+        || values.find((value) => value.ok)
+        || values.find((value) => value.reason)
+        || { ok: false, reason: "岗位切换脚本没有返回结果" };
+    } else if (realClick.reason) {
+      await appendLog(`岗位切换下拉真实点击失败: ${realClick.reason}`);
+    }
+  }
+
+  if (best.ok && best.selected) {
+    await appendLog(`target job already selected: ${job.label || job.city || job.jobId}`);
+    return { ok: true, reason: "already_selected_by_label" };
+  }
+
+  if (best.ok && best.clicked) {
+    await appendLog(`切换目标岗位: ${job.label || job.city || job.jobId}${options.reason ? ` (${options.reason})` : ""}`);
+    await delay(1800);
+    if (job.jobId) await waitForRecommendJobFrame(tabId, job, 10000);
+    else await delay(1800);
+    return { ok: true, reason: "switched" };
+  }
+
+  const afterFrames = await getTabFrames(tabId);
+  if (afterFrames.some((frame) => recommendFrameMatchesJob(frame.url, job))) {
+    await appendLog(`目标岗位已就绪: ${job.label || job.city || job.jobId}`);
+    return { ok: true, reason: "matched_after_probe" };
+  }
+
+  if (job.jobId) {
+    const directUrl = `https://www.zhipin.com/web/frame/recommend/?jobid=${encodeURIComponent(job.jobId)}&status=0&filterParams=&t=&inspectFilterGuide=`;
+    await appendLog(`岗位点击未命中，尝试直接打开目标推荐页: ${job.label || job.jobId}`);
+    await chrome.tabs.update(tabId, { url: directUrl, active: true });
+    await waitForTabComplete(tabId, 15000).catch(() => {});
+    await delay(1200);
+    const directFrames = await getTabFrames(tabId);
+    const active = await chrome.tabs.get(tabId).catch(() => null);
+    if ((active && recommendFrameMatchesJob(active.url, job)) || directFrames.some((frame) => recommendFrameMatchesJob(frame.url, job))) {
+      return { ok: true, reason: "direct_open" };
+    }
+  }
+
+  return {
+    ok: false,
+    reason: best.reason || `未能切换到目标岗位: ${job.label || job.city || job.jobId}`
+  };
+}
+
+async function waitForRecommendJobFrame(tabId, targetJob, timeoutMs) {
+  const deadline = Date.now() + Math.max(1000, timeoutMs || 8000);
+  while (Date.now() < deadline) {
+    if (stopRequested) return false;
+    const frames = await getTabFrames(tabId);
+    if (frames.some((frame) => recommendFrameMatchesJob(frame.url, targetJob))) return true;
+    await delay(350);
+  }
+  return false;
+}
+
+function recommendFrameMatchesJob(url, targetJob) {
+  const job = normalizeTargetJob(targetJob);
+  if (!job || !job.jobId || !url || !String(url).includes("/web/frame/recommend")) return false;
+  try {
+    const params = new URL(String(url)).searchParams;
+    const current = params.get("jobid") || params.get("jobId") || "";
+    return !!current && current === job.jobId;
+  } catch (_) {
+    return String(url).includes(`jobid=${encodeURIComponent(job.jobId)}`)
+      || String(url).includes(`jobId=${encodeURIComponent(job.jobId)}`);
+  }
+}
+
+function dedupeJobs(jobs) {
+  const out = [];
+  const seen = new Set();
+  for (const raw of jobs || []) {
+    const job = normalizeTargetJob(raw);
+    if (!job) continue;
+    const key = (job.jobId ? `id:${job.jobId}` : `txt:${job.city}|${job.title}|${job.label}`).toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(job);
+  }
+  return out;
+}
+
+function sameJobChoice(a, b) {
+  const left = normalizeTargetJob(a);
+  const right = normalizeTargetJob(b);
+  if (!left || !right) return false;
+  if (left.jobId && right.jobId) return left.jobId === right.jobId;
+  return `${left.city}|${left.title}|${left.label}` === `${right.city}|${right.title}|${right.label}`;
 }
 
 async function diagnoseActivePage() {
@@ -1032,6 +3503,106 @@ async function updateLiveProgress(data) {
     status: "running"
   });
   return { ok: true, done: next.done, success: next.success, failed: next.failed, pending: next.pending };
+}
+
+async function pauseLiveRun() {
+  pauseRequested = true;
+  stopRequested = false;
+  await chrome.storage.local.set({ [STOP_KEY]: true });
+  await appendLog("收到暂停请求");
+  const current = await getState();
+  const total = normalizeLiveLimit(current.total || DEFAULT_LIVE_LIMIT);
+  const success = Math.max(0, Number(current.success || 0) || 0);
+  const next = await patchState({
+    running: false,
+    paused: success < total,
+    stopped: false,
+    status: success >= total ? "done" : "paused",
+    message: success >= total ? `实时打招呼完成：成功 ${success}/${total}` : `已暂停：成功 ${success}/${total}`,
+    currentName: "",
+    targetJob: normalizeTargetJob(current.targetJob) || null
+  });
+  return { ok: true, paused: next.paused, success: next.success || 0, total: next.total || total };
+}
+
+async function resumeLiveRun() {
+  const current = await getState();
+  if (current.running) return { ok: true, running: true };
+  if (current.status !== "paused" && !current.paused) {
+    return { ok: false, reason: "当前没有可继续的暂停任务" };
+  }
+  const total = normalizeLiveLimit(current.total || DEFAULT_LIVE_LIMIT);
+  const success = Math.max(0, Number(current.success || 0) || 0);
+  if (success >= total) {
+    await patchState({
+      running: false,
+      paused: false,
+      status: "done",
+      message: `实时打招呼完成：成功 ${success}/${total}`,
+      currentName: ""
+    });
+    return { ok: true, done: true };
+  }
+  const targetJob = normalizeTargetJob(current.targetJob) || null;
+  await appendLog(`继续任务：目标 ${total}，已成功 ${success}，将重新校验目标岗位`);
+  return runLiveRecommend(total, targetJob, {
+    resume: true,
+    done: current.done,
+    success: current.success,
+    failed: current.failed,
+    pending: current.pending,
+    scanned: current.scanned,
+    eligible: current.eligible
+  });
+}
+
+async function pauseLiveState(total, targetJob, aggregate) {
+  await patchState({
+    running: false,
+    paused: aggregate.success < total,
+    stopped: false,
+    status: aggregate.success >= total ? "done" : "paused",
+    message: aggregate.success >= total
+      ? `实时打招呼完成：成功 ${aggregate.success}/${total}`
+      : `已暂停：成功 ${aggregate.success}/${total}`,
+    total,
+    done: aggregate.done,
+    success: aggregate.success,
+    failed: aggregate.failed,
+    pending: aggregate.pending,
+    scanned: aggregate.scanned,
+    eligible: aggregate.eligible,
+    targetJob,
+    currentName: ""
+  });
+  await appendLog(`实时打招呼已暂停：成功 ${aggregate.success}/${total}`);
+  return { ok: true, paused: aggregate.success < total, ...aggregate };
+}
+
+async function stopLiveState(aggregate) {
+  await patchState({
+    running: false,
+    paused: false,
+    stopped: true,
+    status: "stopped",
+    message: "已停止",
+    done: aggregate.done,
+    success: aggregate.success,
+    failed: aggregate.failed,
+    pending: aggregate.pending,
+    currentName: ""
+  });
+  await appendLog("实时队列已停止");
+  return { ok: true, stopped: true, ...aggregate };
+}
+
+function addAggregateDelta(aggregate, value) {
+  aggregate.success += value.success || 0;
+  aggregate.failed += value.failed || 0;
+  aggregate.pending += value.pending || 0;
+  aggregate.done += value.done || 0;
+  aggregate.scanned += value.scanned || 0;
+  aggregate.eligible += value.eligible || 0;
 }
 
 async function appendLog(line) {
@@ -2870,6 +5441,7 @@ async function liveFavoriteInRecommendPool(options) {
     ? (options || {}).processedKeys.map((key) => String(key || "")).filter(Boolean)
     : [];
   const filterConfig = ((options || {}).filterConfig) || {};
+  const targetJob = normalizeTargetJobInPage((options || {}).targetJob || null);
   let lastLiveGreetClickAt = 0;
   let nextLiveGreetClickAt = 0;
   let cachedRecommendScrollTarget = null;
@@ -2935,6 +5507,19 @@ async function liveFavoriteInRecommendPool(options) {
   }
 
   const jobId = currentRecommendJobId();
+  if (targetJob && targetJob.jobId && jobId && targetJob.jobId !== jobId) {
+    logs.push(`目标岗位校验失败: 当前 jobId=${jobId}, 目标 jobId=${targetJob.jobId}`);
+    return { ...baseResult(), ok: false, blocked: true, reason: "当前推荐页不是所选目标岗位，请重新读取岗位并选择", logs };
+  }
+  if (targetJob && !targetJob.jobId && (targetJob.city || targetJob.title)) {
+    const pageText = normalizeText(document.body ? document.body.innerText || "" : "");
+    const cityOk = !targetJob.city || pageText.includes(targetJob.city);
+    const titleOk = !targetJob.title || pageText.includes(targetJob.title);
+    if ((targetJob.city && !cityOk) || (!targetJob.city && targetJob.title && !titleOk)) {
+      logs.push(`目标岗位校验失败: 页面未包含 ${targetJob.city || ""} ${targetJob.title || ""}`);
+      return { ...baseResult(), ok: false, blocked: true, reason: "当前推荐页不像所选目标岗位，请重新读取岗位并选择", logs };
+    }
+  }
 
   logs.push(`实时模式 jobId=${jobId || "未发现"} mode=DOM`);
   const runResult = await scanAndGreetVisibleCandidates(filterConfig, logs);
@@ -3435,13 +6020,13 @@ async function liveFavoriteInRecommendPool(options) {
             detail: `详情打开目标: ${openerInfo}; ${lastDetail}; 错误详情关闭=${closedWrongDetail ? "是" : "否"}`
           };
         }
-        const coworker = hasRecentCoworkerCommunicationRecord(scope, 30);
+        const coworker = hasRecentCoworkerCommunicationRecord(scope, 7);
         if (coworker.found) {
           await tryCloseDetailPanel(scope);
           return {
             ok: false,
-            reason: "同事近30天内沟通过，已跳过",
-            detail: `详情打开目标: ${openerInfo}; ${coworker.detail || "发现近30天同事沟通记录"}`
+            reason: "同事近7天内沟通过，已跳过",
+            detail: `详情打开目标: ${openerInfo}; ${coworker.detail || "发现近7天同事沟通记录"}`
           };
         }
         detailCheckedNoCoworker = true;
@@ -3798,13 +6383,13 @@ async function liveFavoriteInRecommendPool(options) {
             detail: `详情打开目标: ${openerInfo}; ${lastDetail}; 错误详情关闭=${closedWrongDetail ? "是" : "否"}`
           };
         }
-        const coworker = hasRecentCoworkerCommunicationRecord(scope, 30);
+        const coworker = hasRecentCoworkerCommunicationRecord(scope, 7);
         if (coworker.found) {
           await tryCloseDetailPanel(scope);
           return {
             ok: false,
-            reason: "同事近30天内沟通过，已跳过",
-            detail: `详情打开目标: ${openerInfo}; ${coworker.detail || "发现近30天同事沟通记录"}`
+            reason: "同事近7天内沟通过，已跳过",
+            detail: `详情打开目标: ${openerInfo}; ${coworker.detail || "发现近7天同事沟通记录"}`
           };
         }
         detailCheckedNoCoworker = true;
@@ -4108,8 +6693,8 @@ async function liveFavoriteInRecommendPool(options) {
   function recentCoworkerCommunicationInText(text, days) {
     text = normalizeText(text || "");
     if (!hasCoworkerRecordText(text)) return { found: false };
-    if (/刚刚|刚才|今天|今日|昨天|昨日|前天|本周|这周|近\s*30\s*天|30\s*天内|月内/.test(text)) {
-      return { found: true, detail: "相对时间显示在30天内" };
+    if (/刚刚|刚才|今天|今日|昨天|昨日|前天|本周|这周|近\s*7\s*天|7\s*天内|一周内|周内/.test(text)) {
+      return { found: true, detail: "相对时间显示在7天内" };
     }
 
     const cutoff = Date.now() - Math.max(1, Number(days || 30)) * 24 * 60 * 60 * 1000;
@@ -5675,6 +8260,25 @@ async function liveFavoriteInRecommendPool(options) {
     } catch (_) {
       return "";
     }
+  }
+
+  function normalizeTargetJobInPage(job) {
+    if (!job || typeof job !== "object") return null;
+    const text = (value) => String(value || "").trim();
+    const out = {
+      jobId: sanitizeJobIdInPage(job.jobId || job.encryptJobId || ""),
+      city: text(job.city || job.region || job.location),
+      title: text(job.title || job.jobTitle || job.name),
+      label: text(job.label)
+    };
+    return (out.jobId || out.city || out.title || out.label) ? out : null;
+  }
+
+  function sanitizeJobIdInPage(value) {
+    const text = String(value || "").trim();
+    if (!/^[A-Za-z0-9_-]{8,}$/.test(text)) return "";
+    if (!/[A-Za-z]/.test(text)) return "";
+    return text;
   }
 
   function isRecommendPage() {
